@@ -236,8 +236,14 @@ async function extractVideoSamples(
       let farRight = 0;
 
       if (prevData) {
-        for (let y = 0; y < h; y++) {
-          for (let x = 0; x < w; x += 2) {
+        // Focus strictly on the center court ROI to ignore adjacent courts and background
+        const minX = Math.floor(w * 0.18);
+        const maxX = Math.ceil(w * 0.82);
+        const minY = Math.floor(h * 0.14);
+        const maxY = Math.ceil(h * 0.96);
+
+        for (let y = minY; y < maxY; y++) {
+          for (let x = minX; x < maxX; x += 2) {
             const idx = (y * w + x) * 4;
             const diff =
               Math.abs(frame[idx] - prevData[idx]) +
@@ -245,9 +251,19 @@ async function extractVideoSamples(
               Math.abs(frame[idx + 2] - prevData[idx + 2]);
             if (diff > 36) {
               motionTotal += diff;
-              if (y < h * 0.4) kitchenEnergy += diff;
-              else if (y < h * 0.72) transitionEnergy += diff;
-              else baselineEnergy += diff;
+
+              // Perspective zone mapping for rear-court camera:
+              // Center band around the net is Kitchen (NVZ)
+              if (y >= h * 0.36 && y < h * 0.62) {
+                kitchenEnergy += diff;
+              } else if (
+                (y >= h * 0.25 && y < h * 0.36) ||
+                (y >= h * 0.62 && y < h * 0.78)
+              ) {
+                transitionEnergy += diff;
+              } else {
+                baselineEnergy += diff;
+              }
 
               if (y >= h * 0.5) {
                 if (x < w * 0.5) nearLeft += diff;
@@ -328,7 +344,8 @@ function resolvePlayerByQuadrant(
 function classifySampleToShot(
   sample: FrameSample,
   idx: number,
-  totalPeaks: number,
+  shotInRallyIdx: number,
+  isRallyEnd: boolean,
   options: AnalyzeOptions,
   avgMotion: number
 ): ShotEvent {
@@ -346,10 +363,10 @@ function classifySampleToShot(
   }
 
   let shotType: ShotType = 'Dink';
-  if (idx === 0 || idx % 6 === 0) {
+  if (shotInRallyIdx === 0) {
     shotType = 'Serve';
     zone = 'Baseline';
-  } else if (idx === 1 || idx % 6 === 1) {
+  } else if (shotInRallyIdx === 1) {
     shotType = 'Return';
     zone = 'Baseline';
   } else if (zone === 'Kitchen (NVZ)') {
@@ -365,10 +382,11 @@ function classifySampleToShot(
     Math.max(24, Math.round(32 + ratio * 28 + (shotType === 'Drive' ? 14 : 0)))
   );
 
+  // Only the final shot of a rally can end the point (Winner or Lỗi kỹ thuật)
   let outcome: ShotOutcome = 'In Play';
   let quality: ShotQuality = 'Tốt';
-  if (idx === totalPeaks - 1 || ratio > 1.55) {
-    outcome = idx % 3 === 0 ? 'Lỗi kỹ thuật' : 'Winner';
+  if (isRallyEnd) {
+    outcome = ratio < 0.85 ? 'Lỗi kỹ thuật' : 'Winner';
     quality = outcome === 'Winner' ? 'Xuất sắc' : 'Cần chỉnh';
   } else if (ratio > 1.15) {
     quality = 'Xuất sắc';
@@ -415,6 +433,10 @@ async function analyzeWithGeminiVision(
           ? `, sơ đồ vị trí trên khung hình: Sân gần trái = ${options.courtMap.nearLeft}, Sân gần phải = ${options.courtMap.nearRight}, Sân xa trái = ${options.courtMap.farLeft}, Sân xa phải = ${options.courtMap.farRight}`
           : ''
       }).
+QUY TẮC BẮT BUỘC:
+1. CHỈ tập trung phân tích trận đấu ở SÂN CHÍNH GIỮA khung hình, BỎ QUA hoàn toàn người chơi và bóng ở các sân bên cạnh (rìa trái/phải).
+2. Mỗi tình huống (rally) chỉ có tối đa 1 điểm kết thúc (Winner hoặc Lỗi kỹ thuật) ở cú đánh cuối cùng của tình huống đó; các cú đánh ở giữa rally phải là "In Play".
+3. Nếu clip chỉ là 1 tình huống (1 rally), chỉ ghi nhận đúng 1 tình huống (1 Serve mở đầu, không tách thành nhiều tình huống giả).
 Trả về JSON thuần (không markdown) theo đúng schema:
 {
   "overallScore": number (0-100),
@@ -594,9 +616,31 @@ export async function analyzePickleballVideo(
     peaks.sort((a, b) => a.timestampSec - b.timestampSec);
   }
 
-  const shots = peaks.slice(0, 24).map((sample, idx) =>
-    classifySampleToShot(sample, idx, Math.min(peaks.length, 24), options, avgMotion)
-  );
+  const selectedPeaks = peaks.slice(0, 24);
+  let shotInRallyIdx = 0;
+  let rallyCount = selectedPeaks.length > 0 ? 1 : 0;
+
+  const shots = selectedPeaks.map((sample, idx) => {
+    const prev = idx > 0 ? selectedPeaks[idx - 1] : null;
+    const next = idx < selectedPeaks.length - 1 ? selectedPeaks[idx + 1] : null;
+
+    if (prev && sample.timestampSec - prev.timestampSec >= 3.2) {
+      shotInRallyIdx = 0;
+      rallyCount++;
+    }
+
+    const isRallyEnd = !next || next.timestampSec - sample.timestampSec >= 3.2;
+    const shot = classifySampleToShot(
+      sample,
+      idx,
+      shotInRallyIdx,
+      isRallyEnd,
+      options,
+      avgMotion
+    );
+    shotInRallyIdx++;
+    return shot;
+  });
 
   const metrics = computeMetricsFromShots(shots);
   const overallScore = Math.min(
@@ -607,7 +651,7 @@ export async function analyzePickleballVideo(
     )
   );
 
-  const summary = `Phân tích ${shots.length} cú đánh trong ${durationSec} giây: độ ổn định đạt ${metrics.consistencyPct}% với ${metrics.winnerCount} điểm Winner và ${metrics.unforcedErrors} lỗi tự đánh hỏng. Tỷ lệ kiểm soát khu vực Kitchen (NVZ) đạt ${metrics.kitchenControlPct}%, tốc độ bóng trung bình ${metrics.avgPaceKmh} km/h.`;
+  const summary = `Phân tích ${rallyCount} tình huống (${shots.length} cú đánh) trong ${durationSec} giây tại sân chính giữa: độ ổn định đạt ${metrics.consistencyPct}% với ${metrics.winnerCount} điểm Winner và ${metrics.unforcedErrors} lỗi tự đánh hỏng. Tỷ lệ kiểm soát khu vực Kitchen (NVZ) đạt ${metrics.kitchenControlPct}%, tốc độ bóng trung bình ${metrics.avgPaceKmh} km/h.`;
 
   options.onProgress?.(100, 'Hoàn tất phân tích!');
 
