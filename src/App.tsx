@@ -26,7 +26,6 @@ import {
   LogOut,
   Settings,
   PlayCircle,
-  Users,
   ExternalLink,
   Check
 } from 'lucide-react';
@@ -42,8 +41,7 @@ import {
 import {
   analyzePickleballVideo,
   computeMetricsFromShots,
-  createDemoMatchAnalysis,
-  type CourtPositionMap
+  createDemoMatchAnalysis
 } from './engine/videoAnalyzer';
 import type {
   MatchAnalysis,
@@ -66,12 +64,6 @@ export default function App() {
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [matchTitle, setMatchTitle] = useState('Trận Pickleball mới');
   const [matchFormat, setMatchFormat] = useState<MatchFormat>('doubles');
-  const [courtMap, setCourtMap] = useState<CourtPositionMap>({
-    nearLeft: 'Tôi',
-    nearRight: 'Minh',
-    farLeft: 'Hùng',
-    farRight: 'Lan'
-  });
 
   const [geminiApiKey, setGeminiApiKey] = useState('');
   const [showSettings, setShowSettings] = useState(false);
@@ -195,26 +187,23 @@ export default function App() {
     setProgressPct(5);
     setProgressStage('Đang khởi tạo bộ phân tích...');
 
-    const rawPlayers =
+    const defaultPlayers =
       matchFormat === 'doubles'
-        ? [courtMap.nearLeft, courtMap.nearRight, courtMap.farLeft, courtMap.farRight]
+        ? ['Gần - Trái', 'Gần - Phải', 'Xa - Trái', 'Xa - Phải']
         : matchFormat === 'singles'
-          ? [courtMap.nearLeft, courtMap.farLeft]
-          : [courtMap.nearLeft];
-    const players = Array.from(
-      new Set(rawPlayers.map((s) => s.trim()).filter(Boolean))
-    );
+          ? ['Sân gần', 'Sân xa']
+          : ['Người tập'];
 
     try {
       const analyzed = await analyzePickleballVideo(selectedFile, {
         title: matchTitle.trim().slice(0, 140) || 'Trận Pickleball',
         matchType: matchFormat,
-        players: players.length > 0 ? players : ['Tôi'],
+        players: defaultPlayers,
         courtMap: {
-          nearLeft: courtMap.nearLeft.trim() || 'Tôi',
-          nearRight: courtMap.nearRight.trim() || 'Đồng đội',
-          farLeft: courtMap.farLeft.trim() || 'Đối thủ 1',
-          farRight: courtMap.farRight.trim() || 'Đối thủ 2'
+          nearLeft: 'Gần - Trái',
+          nearRight: 'Gần - Phải',
+          farLeft: 'Xa - Trái',
+          farRight: 'Xa - Phải'
         },
         geminiApiKey: geminiApiKey.trim() || undefined,
         onProgress: (pct, stage) => {
@@ -539,90 +528,9 @@ export default function App() {
                 </div>
               </div>
 
-              <div>
-                <label className="flex items-center justify-between text-xs font-semibold text-slate-700 mb-1.5">
-                  <span className="inline-flex items-center gap-1">
-                    <Users className="h-3.5 w-3.5 text-emerald-600" />
-                    Gán vị trí người chơi theo góc sân (góc nhìn camera)
-                  </span>
-                </label>
-
-                <div className="rounded-xl border-2 border-emerald-700 bg-emerald-800 p-2.5 space-y-2">
-                  {matchFormat !== 'drills' && (
-                    <div className="space-y-1">
-                      <div className="text-[10px] font-semibold uppercase tracking-wider text-emerald-200 text-center">
-                        Sân xa camera
-                      </div>
-                      <div
-                        className={`grid gap-2 ${
-                          matchFormat === 'doubles' ? 'grid-cols-2' : 'grid-cols-1'
-                        }`}
-                      >
-                        <input
-                          type="text"
-                          value={courtMap.farLeft}
-                          onChange={(e) =>
-                            setCourtMap((m) => ({ ...m, farLeft: e.target.value }))
-                          }
-                          placeholder={matchFormat === 'doubles' ? 'Xa - Trái' : 'Đối thủ (Sân xa)'}
-                          className="w-full rounded-lg bg-white/95 px-2.5 py-1.5 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-lime-400"
-                        />
-                        {matchFormat === 'doubles' && (
-                          <input
-                            type="text"
-                            value={courtMap.farRight}
-                            onChange={(e) =>
-                              setCourtMap((m) => ({ ...m, farRight: e.target.value }))
-                            }
-                            placeholder="Xa - Phải"
-                            className="w-full rounded-lg bg-white/95 px-2.5 py-1.5 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-lime-400"
-                          />
-                        )}
-                      </div>
-                    </div>
-                  )}
-
-                  {matchFormat !== 'drills' && (
-                    <div className="border-t-2 border-dashed border-white/60 my-1 relative flex justify-center">
-                      <span className="-mt-2.5 rounded bg-emerald-900 px-2 text-[10px] font-bold uppercase tracking-widest text-lime-300">
-                        Lưới
-                      </span>
-                    </div>
-                  )}
-
-                  <div className="space-y-1">
-                    <div
-                      className={`grid gap-2 ${
-                        matchFormat === 'doubles' ? 'grid-cols-2' : 'grid-cols-1'
-                      }`}
-                    >
-                      <input
-                        type="text"
-                        value={courtMap.nearLeft}
-                        onChange={(e) =>
-                          setCourtMap((m) => ({ ...m, nearLeft: e.target.value }))
-                        }
-                        placeholder={matchFormat === 'doubles' ? 'Gần - Trái' : 'Bạn (Sân gần)'}
-                        className="w-full rounded-lg bg-white/95 px-2.5 py-1.5 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-lime-400"
-                      />
-                      {matchFormat === 'doubles' && (
-                        <input
-                          type="text"
-                          value={courtMap.nearRight}
-                          onChange={(e) =>
-                            setCourtMap((m) => ({ ...m, nearRight: e.target.value }))
-                          }
-                          placeholder="Gần - Phải"
-                          className="w-full rounded-lg bg-white/95 px-2.5 py-1.5 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-lime-400"
-                        />
-                      )}
-                    </div>
-                    <div className="text-[10px] font-semibold uppercase tracking-wider text-lime-200 text-center">
-                      {matchFormat === 'drills' ? 'Người tập chính' : 'Sân gần camera'}
-                    </div>
-                  </div>
-                </div>
-              </div>
+              <p className="text-xs text-slate-500">
+                App tự động nhận diện người chơi ở 4 góc sân chính giữa (bỏ qua các sân bên cạnh) và đếm số cú đánh trực tiếp trên clip.
+              </p>
 
               <div className="flex flex-wrap items-center gap-2.5 pt-1">
                 <button
@@ -700,7 +608,6 @@ export default function App() {
               shots={currentMatch.shots}
               players={currentMatch.players}
               matchType={currentMatch.matchType}
-              courtMap={courtMap}
               activeShotId={activeShotId}
               onSelectShot={handleSelectShot}
               seekToSec={seekToSec}

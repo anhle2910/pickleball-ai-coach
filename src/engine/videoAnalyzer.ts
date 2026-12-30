@@ -249,23 +249,27 @@ async function extractVideoSamples(
       let backhandEnergy = 0;
 
       if (prevData) {
-        // Focus strictly on the center court ROI to ignore adjacent courts and background
-        const minX = Math.floor(w * 0.18);
-        const maxX = Math.ceil(w * 0.82);
-        const minY = Math.floor(h * 0.14);
-        const maxY = Math.ceil(h * 0.96);
+        // Perspective trapezoid ROI focused strictly on the center court
+        // Far end of court is narrower in frame than near end, cutting out adjacent courts
+        const minY = Math.floor(h * 0.16);
+        const maxY = Math.ceil(h * 0.94);
         const midX = w * 0.5;
-        const leftCenter = (minX + midX) * 0.5;
-        const rightCenter = (midX + maxX) * 0.5;
 
         for (let y = minY; y < maxY; y++) {
+          const tY = (y - minY) / Math.max(1, maxY - minY);
+          const halfWidth = w * (0.17 + 0.11 * tY);
+          const minX = Math.floor(midX - halfWidth);
+          const maxX = Math.ceil(midX + halfWidth);
+          const leftCenter = (minX + midX) * 0.5;
+          const rightCenter = (midX + maxX) * 0.5;
+
           for (let x = minX; x < maxX; x += 2) {
             const idx = (y * w + x) * 4;
             const diff =
               Math.abs(frame[idx] - prevData[idx]) +
               Math.abs(frame[idx + 1] - prevData[idx + 1]) +
               Math.abs(frame[idx + 2] - prevData[idx + 2]);
-            if (diff > 36) {
+            if (diff > 45) {
               motionTotal += diff;
 
               // Perspective zone mapping for rear-court camera:
@@ -341,36 +345,53 @@ async function extractVideoSamples(
 
 function resolvePlayerByQuadrant(
   sample: FrameSample,
-  idx: number,
+  shotInRallyIdx: number,
+  prevSide: 'near' | 'far' | null,
   options: AnalyzeOptions
-): string {
+): { player: string; side: 'near' | 'far' } {
   const { courtMap, matchType, players } = options;
-  if (!courtMap) {
-    return players[idx % players.length] || 'Tôi';
-  }
+  const nearLeftLabel = courtMap?.nearLeft || 'Gần - Trái';
+  const nearRightLabel = courtMap?.nearRight || 'Gần - Phải';
+  const farLeftLabel = courtMap?.farLeft || 'Xa - Trái';
+  const farRightLabel = courtMap?.farRight || 'Xa - Phải';
 
   const q = sample.quadrantEnergy;
+  const nearTotal = q.nearLeft + q.nearRight;
+  const farTotal = q.farLeft + q.farRight;
+
   if (matchType === 'drills') {
-    return courtMap.nearLeft || players[0] || 'Tôi';
+    return { player: players[0] || 'Người tập', side: 'near' };
+  }
+
+  // Enforce across-the-net alternation inside a rally unless one side is >2.4x stronger
+  let activeSide: 'near' | 'far' = nearTotal >= farTotal ? 'near' : 'far';
+  if (shotInRallyIdx > 0 && prevSide) {
+    const expectedSide: 'near' | 'far' = prevSide === 'near' ? 'far' : 'near';
+    const expectedEnergy = expectedSide === 'near' ? nearTotal : farTotal;
+    const otherEnergy = expectedSide === 'near' ? farTotal : nearTotal;
+    if (otherEnergy <= expectedEnergy * 2.4) {
+      activeSide = expectedSide;
+    }
   }
 
   if (matchType === 'singles') {
-    const nearEnergy = q.nearLeft + q.nearRight;
-    const farEnergy = q.farLeft + q.farRight;
-    return nearEnergy >= farEnergy
-      ? courtMap.nearLeft || players[0] || 'Tôi'
-      : courtMap.farLeft || players[1] || 'Đối thủ';
+    return {
+      player: activeSide === 'near' ? players[0] || 'Sân gần' : players[1] || 'Sân xa',
+      side: activeSide
+    };
   }
 
-  const entries: Array<[keyof CourtPositionMap, number]> = [
-    ['nearLeft', q.nearLeft],
-    ['nearRight', q.nearRight],
-    ['farLeft', q.farLeft],
-    ['farRight', q.farRight]
-  ];
-  entries.sort((a, b) => b[1] - a[1]);
-  const topKey = entries[0][0];
-  return courtMap[topKey] || players[idx % players.length] || 'Tôi';
+  if (activeSide === 'near') {
+    return {
+      player: q.nearLeft >= q.nearRight ? nearLeftLabel : nearRightLabel,
+      side: 'near'
+    };
+  }
+
+  return {
+    player: q.farLeft >= q.farRight ? farLeftLabel : farRightLabel,
+    side: 'far'
+  };
 }
 
 function classifySampleToShot(
@@ -378,10 +399,16 @@ function classifySampleToShot(
   idx: number,
   shotInRallyIdx: number,
   isRallyEnd: boolean,
+  prevSide: 'near' | 'far' | null,
   options: AnalyzeOptions,
   avgMotion: number
-): ShotEvent {
-  const player = resolvePlayerByQuadrant(sample, idx, options);
+): { shot: ShotEvent; side: 'near' | 'far' } {
+  const { player, side } = resolvePlayerByQuadrant(
+    sample,
+    shotInRallyIdx,
+    prevSide,
+    options
+  );
   const ratio = sample.motionTotal / Math.max(avgMotion, 1);
 
   let zone: CourtZone = 'Transition';
@@ -440,17 +467,20 @@ function classifySampleToShot(
   };
 
   return {
-    id: `shot-${idx + 1}`,
-    timestampSec: sample.timestampSec,
-    player,
-    shotType,
-    hand,
-    quality,
-    outcome,
-    zone,
-    paceKmh,
-    note: noteMap[shotType],
-    thumbnailDataUrl: sample.dataUrl
+    shot: {
+      id: `shot-${idx + 1}`,
+      timestampSec: sample.timestampSec,
+      player,
+      shotType,
+      hand,
+      quality,
+      outcome,
+      zone,
+      paceKmh,
+      note: noteMap[shotType],
+      thumbnailDataUrl: sample.dataUrl
+    },
+    side
   };
 }
 
@@ -624,7 +654,7 @@ export async function analyzePickleballVideo(
   const avgMotion =
     nonZeroMotions.reduce((a, b) => a + b, 0) / Math.max(nonZeroMotions.length, 1);
 
-  // Pick local peaks separated by at least 1.2s
+  // Pick local peaks separated by at least 1.2s with stronger noise gate
   const peaks: FrameSample[] = [];
   for (let i = 1; i < samples.length; i++) {
     const cur = samples[i];
@@ -633,7 +663,7 @@ export async function analyzePickleballVideo(
     const isLocalPeak =
       cur.motionTotal >= prev.motionTotal * 0.95 &&
       (!next || cur.motionTotal >= next.motionTotal * 0.95) &&
-      cur.motionTotal > avgMotion * 0.55;
+      cur.motionTotal > avgMotion * 0.72;
 
     if (
       isLocalPeak &&
@@ -643,11 +673,11 @@ export async function analyzePickleballVideo(
     }
   }
 
-  // Ensure at least 6 representative shots for short clips
-  if (peaks.length < 6) {
-    const stride = Math.max(1, Math.floor(samples.length / 6));
-    for (let i = 1; i < samples.length && peaks.length < 8; i += stride) {
-      if (!peaks.some((p) => Math.abs(p.timestampSec - samples[i].timestampSec) < 0.8)) {
+  // Ensure at least 4 representative shots for short clips
+  if (peaks.length < 4) {
+    const stride = Math.max(1, Math.floor(samples.length / 5));
+    for (let i = 1; i < samples.length && peaks.length < 6; i += stride) {
+      if (!peaks.some((p) => Math.abs(p.timestampSec - samples[i].timestampSec) < 0.9)) {
         peaks.push(samples[i]);
       }
     }
@@ -657,6 +687,7 @@ export async function analyzePickleballVideo(
   const selectedPeaks = peaks.slice(0, 24);
   let shotInRallyIdx = 0;
   let rallyCount = selectedPeaks.length > 0 ? 1 : 0;
+  let prevSide: 'near' | 'far' | null = null;
 
   const shots = selectedPeaks.map((sample, idx) => {
     const prev = idx > 0 ? selectedPeaks[idx - 1] : null;
@@ -664,18 +695,21 @@ export async function analyzePickleballVideo(
 
     if (prev && sample.timestampSec - prev.timestampSec >= 3.2) {
       shotInRallyIdx = 0;
+      prevSide = null;
       rallyCount++;
     }
 
     const isRallyEnd = !next || next.timestampSec - sample.timestampSec >= 3.2;
-    const shot = classifySampleToShot(
+    const { shot, side } = classifySampleToShot(
       sample,
       idx,
       shotInRallyIdx,
       isRallyEnd,
+      prevSide,
       options,
       avgMotion
     );
+    prevSide = side;
     shotInRallyIdx++;
     return shot;
   });

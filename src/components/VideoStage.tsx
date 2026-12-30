@@ -52,10 +52,12 @@ export const VideoStage: React.FC<VideoStageProps> = ({
     null;
 
   const overlaySlots: PlayerOverlaySlot[] = useMemo(() => {
-    const nearLeft = courtMap?.nearLeft?.trim() || players[0] || 'Tôi';
-    const nearRight = courtMap?.nearRight?.trim() || players[1] || 'Đồng đội';
-    const farLeft = courtMap?.farLeft?.trim() || players[2] || players[1] || 'Đối thủ 1';
-    const farRight = courtMap?.farRight?.trim() || players[3] || 'Đối thủ 2';
+    const nearLeft = courtMap?.nearLeft?.trim() || players[0] || 'Gần - Trái';
+    const nearRight = courtMap?.nearRight?.trim() || players[1] || 'Gần - Phải';
+    const farLeft =
+      courtMap?.farLeft?.trim() ||
+      (matchType === 'singles' ? players[1] || 'Sân xa' : players[2] || 'Xa - Trái');
+    const farRight = courtMap?.farRight?.trim() || players[3] || 'Xa - Phải';
 
     if (matchType === 'drills') {
       return [
