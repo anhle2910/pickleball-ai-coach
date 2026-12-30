@@ -255,11 +255,31 @@ export const MatchDashboard: React.FC<MatchDashboardProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {playerStats.map((p) => (
-                <tr key={p.name} className="hover:bg-slate-50/70">
-                  <td className="py-3 pr-3 font-bold text-slate-900 whitespace-nowrap">
-                    {p.name}
-                  </td>
+              {playerStats.map((p, idx) => {
+                const prof = match.metrics.playerProfiles?.find((pr) => pr.id === p.name);
+                const badgeColor = prof?.color || ['#84cc16', '#38bdf8', '#f59e0b', '#f472b6'][idx % 4];
+                return (
+                  <tr key={p.name} className="hover:bg-slate-50/70">
+                    <td className="py-2.5 pr-3 font-bold text-slate-900 whitespace-nowrap">
+                      <div className="flex items-center gap-2">
+                        {prof?.avatarDataUrl ? (
+                          <img
+                            src={prof.avatarDataUrl}
+                            alt={p.name}
+                            style={{ borderColor: badgeColor }}
+                            className="h-8 w-8 rounded-full object-cover border-2 shrink-0"
+                          />
+                        ) : (
+                          <span
+                            style={{ backgroundColor: badgeColor }}
+                            className="inline-flex h-6 w-6 items-center justify-center rounded-full text-[10px] font-black text-slate-950 shrink-0"
+                          >
+                            {p.name}
+                          </span>
+                        )}
+                        <span>{p.name}</span>
+                      </div>
+                    </td>
                   <td className="py-3 px-2 text-center font-semibold text-slate-700">
                     {p.total}
                   </td>
@@ -293,13 +313,14 @@ export const MatchDashboard: React.FC<MatchDashboardProps> = ({
                       {p.byType[t]}
                     </td>
                   ))}
-                  <td className="py-3 pl-2 text-center whitespace-nowrap">
-                    <span className="text-emerald-700 font-bold">{p.winners}</span>
-                    <span className="text-slate-400"> / </span>
-                    <span className="text-rose-600 font-bold">{p.errors}</span>
-                  </td>
-                </tr>
-              ))}
+                    <td className="py-3 pl-2 text-center whitespace-nowrap">
+                      <span className="text-emerald-700 font-bold">{p.winners}</span>
+                      <span className="text-slate-400"> / </span>
+                      <span className="text-rose-600 font-bold">{p.errors}</span>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

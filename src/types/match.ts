@@ -14,6 +14,21 @@ export type ShotQuality = 'Xuất sắc' | 'Tốt' | 'Cần chỉnh';
 export type ShotOutcome = 'Winner' | 'In Play' | 'Lỗi kỹ thuật';
 export type CourtZone = 'Kitchen (NVZ)' | 'Transition' | 'Baseline';
 
+export interface PlayerTrackPoint {
+  t: number;
+  x: number;
+  y: number;
+}
+
+export interface PlayerProfile {
+  id: string;
+  color: string;
+  team: 'near' | 'far';
+  avatarDataUrl?: string;
+  anchorX: number;
+  anchorY: number;
+}
+
 export interface ShotEvent {
   id: string;
   timestampSec: number;
@@ -25,6 +40,8 @@ export interface ShotEvent {
   zone: CourtZone;
   paceKmh: number;
   note: string;
+  hitX?: number;
+  hitY?: number;
   thumbnailDataUrl?: string;
 }
 
@@ -52,6 +69,8 @@ export interface MatchMetrics {
     baseline: number;
   };
   shotDistribution: Record<ShotType, number>;
+  playerProfiles?: PlayerProfile[];
+  trackKeyframes?: Record<string, PlayerTrackPoint[]>;
 }
 
 export interface MatchAnalysis {

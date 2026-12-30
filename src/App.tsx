@@ -187,24 +187,10 @@ export default function App() {
     setProgressPct(5);
     setProgressStage('Đang khởi tạo bộ phân tích...');
 
-    const defaultPlayers =
-      matchFormat === 'doubles'
-        ? ['Gần - Trái', 'Gần - Phải', 'Xa - Trái', 'Xa - Phải']
-        : matchFormat === 'singles'
-          ? ['Sân gần', 'Sân xa']
-          : ['Người tập'];
-
     try {
       const analyzed = await analyzePickleballVideo(selectedFile, {
         title: matchTitle.trim().slice(0, 140) || 'Trận Pickleball',
         matchType: matchFormat,
-        players: defaultPlayers,
-        courtMap: {
-          nearLeft: 'Gần - Trái',
-          nearRight: 'Gần - Phải',
-          farLeft: 'Xa - Trái',
-          farRight: 'Xa - Phải'
-        },
         geminiApiKey: geminiApiKey.trim() || undefined,
         onProgress: (pct, stage) => {
           setProgressPct(pct);
@@ -259,11 +245,23 @@ export default function App() {
         }
       }
 
-      // Strip thumbnails if payload is large so it fits comfortably within 1MB document limits
+      // Downsample trackKeyframes and strip large thumbnails if needed to stay well within 1MB Firestore doc limit
+      let sanitizedMetrics = currentMatch.metrics;
+      if (sanitizedMetrics.trackKeyframes) {
+        const compactTracks: typeof sanitizedMetrics.trackKeyframes = {};
+        for (const [pid, pts] of Object.entries(sanitizedMetrics.trackKeyframes)) {
+          compactTracks[pid] = pts.filter((_, i) => i % 3 === 0 || i === pts.length - 1);
+        }
+        sanitizedMetrics = { ...sanitizedMetrics, trackKeyframes: compactTracks };
+      }
+
       const rawShots = currentMatch.shots;
-      const estimatedSize = JSON.stringify(currentMatch).length;
+      const estimatedSize = JSON.stringify({
+        ...currentMatch,
+        metrics: sanitizedMetrics
+      }).length;
       const sanitizedShots =
-        estimatedSize > 650000
+        estimatedSize > 620000
           ? rawShots.map(({ thumbnailDataUrl: _omit, ...rest }) => rest)
           : rawShots;
 
@@ -272,6 +270,7 @@ export default function App() {
         title: currentMatch.title.slice(0, 140),
         ownerId: activeUser.uid,
         ownerName: (activeUser.displayName || 'Người chơi').slice(0, 100),
+        metrics: sanitizedMetrics,
         shots: sanitizedShots,
         createdAt: new Date().toISOString()
       };
@@ -341,7 +340,11 @@ export default function App() {
     setCurrentMatch({
       ...currentMatch,
       shots: nextShots,
-      metrics: computeMetricsFromShots(nextShots)
+      metrics: computeMetricsFromShots(
+        nextShots,
+        currentMatch.metrics.playerProfiles,
+        currentMatch.metrics.trackKeyframes
+      )
     });
   };
 
@@ -608,6 +611,8 @@ export default function App() {
               shots={currentMatch.shots}
               players={currentMatch.players}
               matchType={currentMatch.matchType}
+              playerProfiles={currentMatch.metrics.playerProfiles}
+              trackKeyframes={currentMatch.metrics.trackKeyframes}
               activeShotId={activeShotId}
               onSelectShot={handleSelectShot}
               seekToSec={seekToSec}

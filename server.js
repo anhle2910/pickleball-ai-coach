@@ -15,6 +15,18 @@ app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', service: 'pickleball-ai-coach' });
 });
 
+app.use(
+  '/mediapipe/wasm',
+  express.static(path.join(__dirname, 'node_modules/@mediapipe/tasks-vision/wasm'), {
+    maxAge: '7d',
+    setHeaders: (res, filePath) => {
+      if (filePath.endsWith('.wasm')) {
+        res.setHeader('Content-Type', 'application/wasm');
+      }
+    }
+  })
+);
+
 const distPath = path.join(__dirname, 'dist');
 app.use(express.static(distPath));
 
