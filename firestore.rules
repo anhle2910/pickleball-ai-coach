@@ -1,0 +1,88 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// Collection matches (ID: auto) -> fields:
+//   ownerId: string (required, immutable, <= 128)
+//   ownerName: string (required, <= 100)
+//   title: string (required, 1..140)
+//   matchType: string (required, 'singles' | 'doubles' | 'drills')
+//   isPublic: bool (required)
+//   durationSec: number (required, 0..7200)
+//   analysisMode: string (required, 'motion-cv' | 'gemini-vision')
+//   players: list (required, 1..6)
+//   overallScore: number (required, 0..100)
+//   summary: string (required, <= 2000)
+//   metrics: map (required, <= 20 keys)
+//   shots: list (required, <= 100 items)
+//   improvements: list (required, <= 12 items)
+//   createdAt: string (required, immutable, <= 40)
+//
+// Access Matrix:
+// Collection matches ->
+//   get: public if isPublic == true, otherwise owner (ownerId == request.auth.uid)
+//   list: authenticated owner only (ownerId == request.auth.uid)
+//   create: authenticated owner (ownerId == request.auth.uid) + isValidMatch
+//   update: authenticated owner (ownerId == request.auth.uid) + immutable ownerId/createdAt + isValidMatch
+//   delete: authenticated owner (ownerId == request.auth.uid)
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidMatch(data) {
+      return hasRequiredFields([
+          'ownerId', 'ownerName', 'title', 'matchType', 'isPublic',
+          'durationSec', 'analysisMode', 'players', 'overallScore',
+          'summary', 'metrics', 'shots', 'improvements', 'createdAt'
+        ])
+        && hasOnlyAllowedFields([
+          'ownerId', 'ownerName', 'title', 'matchType', 'isPublic',
+          'durationSec', 'analysisMode', 'players', 'overallScore',
+          'summary', 'metrics', 'shots', 'improvements', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128
+        && data.ownerName is string && data.ownerName.size() <= 100
+        && data.title is string && data.title.size() > 0 && data.title.size() <= 140
+        && data.matchType in ['singles', 'doubles', 'drills']
+        && data.isPublic is bool
+        && data.durationSec is number && data.durationSec >= 0 && data.durationSec <= 7200
+        && data.analysisMode in ['motion-cv', 'gemini-vision']
+        && data.players is list && data.players.size() >= 1 && data.players.size() <= 6
+        && data.overallScore is number && data.overallScore >= 0 && data.overallScore <= 100
+        && data.summary is string && data.summary.size() <= 2000
+        && data.metrics is map && data.metrics.keys().size() <= 20
+        && data.shots is list && data.shots.size() <= 100
+        && data.improvements is list && data.improvements.size() <= 12
+        && data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 40;
+    }
+
+    match /matches/{matchId} {
+      allow get: if resource.data.isPublic == true
+        || (isAuthenticated() && resource.data.ownerId == request.auth.uid);
+      allow list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && isValidMatch(request.resource.data);
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && areImmutableFieldsUnchanged(['ownerId', 'createdAt'])
+        && isValidMatch(request.resource.data);
+      allow delete: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid;
+    }
+  }
+}

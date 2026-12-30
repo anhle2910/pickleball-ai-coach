@@ -1,0 +1,94 @@
+{
+  "entities": {
+    "MatchAnalysis": {
+      "title": "MatchAnalysis",
+      "description": "A pickleball match or practice clip analysis with shot telemetry, match evaluation, and improvement drills.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who saved the match analysis.",
+          "maxLength": 128
+        },
+        "ownerName": {
+          "type": "string",
+          "description": "Display name of the match owner.",
+          "maxLength": 100
+        },
+        "title": {
+          "type": "string",
+          "description": "Match or clip title.",
+          "maxLength": 140
+        },
+        "matchType": {
+          "type": "string",
+          "description": "Format of play: singles, doubles, or drills.",
+          "maxLength": 20
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Whether friends with the link can view this match analysis."
+        },
+        "durationSec": {
+          "type": "number",
+          "description": "Clip duration in seconds."
+        },
+        "analysisMode": {
+          "type": "string",
+          "description": "Engine used: motion-cv or gemini-vision.",
+          "maxLength": 30
+        },
+        "players": {
+          "type": "array",
+          "description": "List of players tagged in the clip."
+        },
+        "overallScore": {
+          "type": "number",
+          "description": "Overall match performance score from 0 to 100."
+        },
+        "summary": {
+          "type": "string",
+          "description": "Executive summary of the match performance.",
+          "maxLength": 2000
+        },
+        "metrics": {
+          "type": "object",
+          "description": "Key match metrics: totalShots, avgRallyLength, consistencyPct, kitchenControlPct, winnerCount, unforcedErrors, avgPaceKmh."
+        },
+        "shots": {
+          "type": "array",
+          "description": "Detected shots with timestampSec, player, shotType, quality, outcome, and note."
+        },
+        "improvements": {
+          "type": "array",
+          "description": "Personalized coaching recommendations and drills."
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO 8601 creation timestamp.",
+          "maxLength": 40
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "matchType",
+        "isPublic",
+        "durationSec",
+        "analysisMode",
+        "overallScore",
+        "summary",
+        "metrics",
+        "shots",
+        "improvements",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/matches/{matchId}": {
+      "schema": "MatchAnalysis",
+      "description": "Saved pickleball match analyses owned by users, optionally shared publicly with friends."
+    }
+  }
+}
