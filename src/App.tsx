@@ -41,10 +41,17 @@ import {
 } from './firebase';
 import {
   analyzePickleballVideo,
+  computeMetricsFromShots,
   createDemoMatchAnalysis,
   type CourtPositionMap
 } from './engine/videoAnalyzer';
-import type { MatchAnalysis, MatchFormat, ShotEvent } from './types/match';
+import type {
+  MatchAnalysis,
+  MatchFormat,
+  ShotEvent,
+  ShotHand,
+  ShotType
+} from './types/match';
 import { VideoStage } from './components/VideoStage';
 import { MatchDashboard } from './components/MatchDashboard';
 import { HistoryDrawer } from './components/HistoryDrawer';
@@ -324,6 +331,28 @@ export default function App() {
       shots: currentMatch.shots.map((s) =>
         s.id === shotId ? { ...s, player: newPlayer } : s
       )
+    });
+  };
+
+  const handleUpdateShotHand = (shotId: string, newHand: ShotHand) => {
+    if (!currentMatch) return;
+    setCurrentMatch({
+      ...currentMatch,
+      shots: currentMatch.shots.map((s) =>
+        s.id === shotId ? { ...s, hand: newHand } : s
+      )
+    });
+  };
+
+  const handleUpdateShotType = (shotId: string, newType: ShotType) => {
+    if (!currentMatch) return;
+    const nextShots = currentMatch.shots.map((s) =>
+      s.id === shotId ? { ...s, shotType: newType } : s
+    );
+    setCurrentMatch({
+      ...currentMatch,
+      shots: nextShots,
+      metrics: computeMetricsFromShots(nextShots)
     });
   };
 
@@ -679,6 +708,8 @@ export default function App() {
               activeShotId={activeShotId}
               onSelectShot={handleSelectShot}
               onUpdateShotPlayer={handleUpdateShotPlayer}
+              onUpdateShotHand={handleUpdateShotHand}
+              onUpdateShotType={handleUpdateShotType}
             />
           </section>
         )}

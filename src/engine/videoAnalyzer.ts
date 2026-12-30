@@ -5,6 +5,7 @@ import type {
   MatchFormat,
   MatchMetrics,
   ShotEvent,
+  ShotHand,
   ShotOutcome,
   ShotQuality,
   ShotType
@@ -38,29 +39,39 @@ interface FrameSample {
     farLeft: number;
     farRight: number;
   };
+  forehandEnergy: number;
+  backhandEnergy: number;
   dataUrl: string;
 }
 
-const ALL_SHOT_TYPES: ShotType[] = [
+export const STANDARD_SHOT_TYPES: ShotType[] = [
   'Serve',
   'Return',
-  '3rd Shot Drop',
-  'Dink',
   'Drive',
-  'Volley',
+  'Drop',
   'Reset',
+  'Dink',
   'Lob'
 ];
+
+export const SHOT_DEFINITIONS: Record<ShotType, string> = {
+  Serve: 'Cú giao bóng bắt đầu một điểm, đánh từ sau vạch Baseline chéo sân sang ô đối phương.',
+  Return: 'Cú trả giao bóng đầu tiên sau khi bóng nảy, thường đánh sâu về cuối sân để có thời gian tiến lên lưới.',
+  Drive: 'Cú đánh thẳng, lực mạnh và tốc độ cao (nhanh, xoáy tới) nhằm gây áp lực hoặc dứt điểm.',
+  Drop: 'Cú bỏ nhỏ vòng cung mềm (thường là cú thứ 3 - 3rd Shot Drop) đưa bóng rơi vào khu vực Kitchen để trung hòa lợi thế lưới.',
+  Reset: 'Cú chặn mềm/giảm lực để hóa giải các pha bóng tấn công mạnh của đối thủ, đưa bóng rơi nhẹ vào Kitchen.',
+  Dink: 'Cú đánh nhẹ tầm thấp tại khu vực Kitchen (NVZ) qua mép lưới, giữ thế giằng co và chờ cơ hội.',
+  Lob: 'Cú lốp bóng cao qua đầu đối thủ đang áp sát lưới, buộc họ phải lùi về cuối sân.'
+};
 
 function emptyDistribution(): Record<ShotType, number> {
   return {
     Serve: 0,
     Return: 0,
-    '3rd Shot Drop': 0,
-    Dink: 0,
     Drive: 0,
-    Volley: 0,
+    Drop: 0,
     Reset: 0,
+    Dink: 0,
     Lob: 0
   };
 }
@@ -146,13 +157,13 @@ function buildImprovements(
     });
   }
 
-  if ((metrics.shotDistribution['3rd Shot Drop'] || 0) < Math.max(2, Math.floor(metrics.totalShots * 0.1))) {
+  if ((metrics.shotDistribution.Drop || 0) < Math.max(2, Math.floor(metrics.totalShots * 0.1))) {
     tips.push({
       id: 'tip-drop',
       category: 'Kỹ thuật',
       priority: 'Trung bình',
-      title: 'Bổ sung cú 3rd Shot Drop để trung hòa lưới',
-      observation: 'Tần suất sử dụng 3rd Shot Drop còn thấp; bạn đang ưu tiên Drive mạnh khi đối thủ đã đứng sẵn ở lưới.',
+      title: 'Bổ sung cú Drop (3rd Shot Drop) để trung hòa lưới',
+      observation: 'Tần suất sử dụng cú Drop còn thấp; bạn đang ưu tiên Drive mạnh khi đối thủ đã đứng sẵn ở lưới.',
       drill: 'Bài tập Soft Hands Bucket: Đứng ở Baseline thả 30 quả bóng vòng cung cao qua lưới rơi gọn vào khu vực Kitchen đối phương.',
       targetMetric: 'Mục tiêu: ≥ 15% tổng số cú đánh'
     });
@@ -234,6 +245,8 @@ async function extractVideoSamples(
       let nearRight = 0;
       let farLeft = 0;
       let farRight = 0;
+      let forehandEnergy = 0;
+      let backhandEnergy = 0;
 
       if (prevData) {
         // Focus strictly on the center court ROI to ignore adjacent courts and background
@@ -241,6 +254,9 @@ async function extractVideoSamples(
         const maxX = Math.ceil(w * 0.82);
         const minY = Math.floor(h * 0.14);
         const maxY = Math.ceil(h * 0.96);
+        const midX = w * 0.5;
+        const leftCenter = (minX + midX) * 0.5;
+        const rightCenter = (midX + maxX) * 0.5;
 
         for (let y = minY; y < maxY; y++) {
           for (let x = minX; x < maxX; x += 2) {
@@ -266,11 +282,25 @@ async function extractVideoSamples(
               }
 
               if (y >= h * 0.5) {
-                if (x < w * 0.5) nearLeft += diff;
-                else nearRight += diff;
+                if (x < midX) {
+                  nearLeft += diff;
+                  if (x >= leftCenter) forehandEnergy += diff;
+                  else backhandEnergy += diff;
+                } else {
+                  nearRight += diff;
+                  if (x >= rightCenter) forehandEnergy += diff;
+                  else backhandEnergy += diff;
+                }
               } else {
-                if (x < w * 0.5) farLeft += diff;
-                else farRight += diff;
+                if (x < midX) {
+                  farLeft += diff;
+                  if (x < leftCenter) forehandEnergy += diff;
+                  else backhandEnergy += diff;
+                } else {
+                  farRight += diff;
+                  if (x < rightCenter) forehandEnergy += diff;
+                  else backhandEnergy += diff;
+                }
               }
             }
           }
@@ -292,6 +322,8 @@ async function extractVideoSamples(
         transitionEnergy,
         baselineEnergy,
         quadrantEnergy: { nearLeft, nearRight, farLeft, farRight },
+        forehandEnergy,
+        backhandEnergy,
         dataUrl
       });
 
@@ -370,12 +402,15 @@ function classifySampleToShot(
     shotType = 'Return';
     zone = 'Baseline';
   } else if (zone === 'Kitchen (NVZ)') {
-    shotType = ratio > 1.35 ? 'Volley' : 'Dink';
+    shotType = ratio > 1.35 ? 'Drive' : 'Dink';
   } else if (zone === 'Transition') {
-    shotType = ratio > 1.25 ? 'Reset' : '3rd Shot Drop';
+    shotType = ratio > 1.25 ? 'Reset' : 'Drop';
   } else {
-    shotType = ratio > 1.3 ? 'Drive' : 'Lob';
+    shotType = ratio > 1.28 ? 'Drive' : 'Lob';
   }
+
+  const hand: ShotHand =
+    sample.forehandEnergy >= sample.backhandEnergy ? 'Thuận tay' : 'Trái tay';
 
   const paceKmh = Math.min(
     98,
@@ -397,11 +432,10 @@ function classifySampleToShot(
   const noteMap: Record<ShotType, string> = {
     Serve: 'Giao bóng sâu về cuối sân, tạo áp lực ngay nhịp đầu.',
     Return: 'Trả giao bóng sâu, có đủ thời gian dâng lên khu vực giữa sân.',
-    '3rd Shot Drop': 'Cú bỏ nhỏ vòng cung đưa bóng rơi mềm vào khu vực Kitchen.',
-    Dink: 'Nhịp Dink kiểm soát thấp qua mép lưới, giữ thế cân bằng.',
     Drive: 'Cú đánh thẳng tốc độ cao nhắm vào khoảng trống giữa hai đối thủ.',
-    Volley: 'Bắt vô-lê nhanh trên không tại vạch Kitchen.',
+    Drop: 'Cú bỏ nhỏ vòng cung đưa bóng rơi mềm vào khu vực Kitchen.',
     Reset: 'Hóa giải bóng mạnh thành cú chặn mềm rơi vào khu vực an toàn.',
+    Dink: 'Nhịp Dink kiểm soát thấp qua mép lưới, giữ thế cân bằng.',
     Lob: 'Lốp bóng cao qua đầu đối thủ đang áp sát lưới.'
   };
 
@@ -410,6 +444,7 @@ function classifySampleToShot(
     timestampSec: sample.timestampSec,
     player,
     shotType,
+    hand,
     quality,
     outcome,
     zone,
@@ -437,6 +472,7 @@ QUY TẮC BẮT BUỘC:
 1. CHỈ tập trung phân tích trận đấu ở SÂN CHÍNH GIỮA khung hình, BỎ QUA hoàn toàn người chơi và bóng ở các sân bên cạnh (rìa trái/phải).
 2. Mỗi tình huống (rally) chỉ có tối đa 1 điểm kết thúc (Winner hoặc Lỗi kỹ thuật) ở cú đánh cuối cùng của tình huống đó; các cú đánh ở giữa rally phải là "In Play".
 3. Nếu clip chỉ là 1 tình huống (1 rally), chỉ ghi nhận đúng 1 tình huống (1 Serve mở đầu, không tách thành nhiều tình huống giả).
+4. Phân loại đúng 1 trong 7 cú đánh chuẩn: Serve, Return, Drive, Drop, Reset, Dink, Lob và xác định rõ "hand" là "Thuận tay" (Forehand) hay "Trái tay" (Backhand).
 Trả về JSON thuần (không markdown) theo đúng schema:
 {
   "overallScore": number (0-100),
@@ -445,7 +481,8 @@ Trả về JSON thuần (không markdown) theo đúng schema:
     {
       "timestampSec": number,
       "player": string (chọn trong: ${options.players.join(', ')}),
-      "shotType": "Serve"|"Return"|"3rd Shot Drop"|"Dink"|"Drive"|"Volley"|"Reset"|"Lob",
+      "shotType": "Serve"|"Return"|"Drive"|"Drop"|"Reset"|"Dink"|"Lob",
+      "hand": "Thuận tay"|"Trái tay",
       "quality": "Xuất sắc"|"Tốt"|"Cần chỉnh",
       "outcome": "Winner"|"In Play"|"Lỗi kỹ thuật",
       "zone": "Kitchen (NVZ)"|"Transition"|"Baseline",
@@ -518,9 +555,10 @@ Trả về JSON thuần (không markdown) theo đúng schema:
         id: `shot-${idx + 1}`,
         timestampSec: Number(s.timestampSec ?? nearestSample.timestampSec),
         player: s.player || options.players[0] || 'Tôi',
-        shotType: ALL_SHOT_TYPES.includes(s.shotType as ShotType)
+        shotType: STANDARD_SHOT_TYPES.includes(s.shotType as ShotType)
           ? (s.shotType as ShotType)
           : 'Dink',
+        hand: s.hand === 'Trái tay' ? 'Trái tay' : 'Thuận tay',
         quality: (s.quality as ShotQuality) || 'Tốt',
         outcome: (s.outcome as ShotOutcome) || 'In Play',
         zone: (s.zone as CourtZone) || 'Kitchen (NVZ)',
@@ -681,6 +719,7 @@ export function createDemoMatchAnalysis(): Omit<
       timestampSec: 1.5,
       player: 'Tôi',
       shotType: 'Serve',
+      hand: 'Thuận tay',
       quality: 'Xuất sắc',
       outcome: 'In Play',
       zone: 'Baseline',
@@ -692,83 +731,91 @@ export function createDemoMatchAnalysis(): Omit<
       timestampSec: 3.1,
       player: 'Hùng',
       shotType: 'Return',
+      hand: 'Trái tay',
       quality: 'Tốt',
       outcome: 'In Play',
       zone: 'Baseline',
       paceKmh: 56,
-      note: 'Trả giao bóng tương đối sâu, đủ thời gian dâng lên lưới.'
+      note: 'Trả giao bóng trái tay tương đối sâu, đủ thời gian dâng lên lưới.'
     },
     {
       id: 'shot-3',
       timestampSec: 4.8,
       player: 'Tôi',
-      shotType: '3rd Shot Drop',
+      shotType: 'Drop',
+      hand: 'Thuận tay',
       quality: 'Xuất sắc',
       outcome: 'In Play',
       zone: 'Transition',
       paceKmh: 36,
-      note: 'Bỏ nhỏ vòng cung mềm qua mép lưới vào ô Kitchen.'
+      note: 'Cú Drop (3rd Shot Drop) vòng cung mềm qua mép lưới vào ô Kitchen.'
     },
     {
       id: 'shot-4',
       timestampSec: 6.4,
       player: 'Lan',
       shotType: 'Dink',
+      hand: 'Trái tay',
       quality: 'Tốt',
       outcome: 'In Play',
       zone: 'Kitchen (NVZ)',
       paceKmh: 28,
-      note: 'Dink chéo sân giữ bóng thấp, không cho cơ hội tấn công.'
+      note: 'Dink trái tay chéo sân giữ bóng thấp, không cho cơ hội tấn công.'
     },
     {
       id: 'shot-5',
       timestampSec: 8.2,
       player: 'Minh',
       shotType: 'Dink',
+      hand: 'Thuận tay',
       quality: 'Cần chỉnh',
       outcome: 'In Play',
       zone: 'Kitchen (NVZ)',
       paceKmh: 32,
-      note: 'Bóng hơi cao hơn mép lưới ~15cm, tạo cơ hội cho đối thủ Speed-up.'
+      note: 'Bóng hơi cao hơn mép lưới ~15cm, tạo cơ hội cho đối thủ tấn công.'
     },
     {
       id: 'shot-6',
       timestampSec: 9.6,
       player: 'Hùng',
       shotType: 'Drive',
+      hand: 'Thuận tay',
       quality: 'Tốt',
       outcome: 'In Play',
       zone: 'Kitchen (NVZ)',
       paceKmh: 81,
-      note: 'Tăng tốc bất ngờ nhắm vào hông phải người chơi.'
+      note: 'Drive thuận tay tốc độ cao nhắm vào hông phải người chơi.'
     },
     {
       id: 'shot-7',
       timestampSec: 11.0,
       player: 'Tôi',
       shotType: 'Reset',
+      hand: 'Trái tay',
       quality: 'Xuất sắc',
       outcome: 'In Play',
       zone: 'Transition',
       paceKmh: 34,
-      note: 'Thả lỏng cổ tay hóa giải cú Drive mạnh thành bóng rơi sát lưới.'
+      note: 'Chặn trái tay mềm hóa giải cú Drive mạnh thành bóng rơi sát lưới.'
     },
     {
       id: 'shot-8',
       timestampSec: 13.4,
       player: 'Tôi',
-      shotType: 'Volley',
+      shotType: 'Drive',
+      hand: 'Thuận tay',
       quality: 'Xuất sắc',
       outcome: 'Winner',
       zone: 'Kitchen (NVZ)',
       paceKmh: 76,
-      note: 'Bắt vô-lê dứt điểm vào khoảng trống giữa hai đối thủ!'
+      note: 'Bắt bóng nhanh thuận tay dứt điểm vào khoảng trống giữa hai đối thủ!'
     },
     {
       id: 'shot-9',
       timestampSec: 17.5,
       player: 'Minh',
       shotType: 'Serve',
+      hand: 'Thuận tay',
       quality: 'Tốt',
       outcome: 'In Play',
       zone: 'Baseline',
@@ -779,12 +826,13 @@ export function createDemoMatchAnalysis(): Omit<
       id: 'shot-10',
       timestampSec: 19.8,
       player: 'Lan',
-      shotType: 'Drive',
+      shotType: 'Lob',
+      hand: 'Trái tay',
       quality: 'Cần chỉnh',
       outcome: 'Lỗi kỹ thuật',
       zone: 'Baseline',
-      paceKmh: 86,
-      note: 'Đánh bóng quá lực khi chưa kịp hạ trọng tâm, bóng ra ngoài biên cuối.'
+      paceKmh: 58,
+      note: 'Lốp bóng trái tay hơi dư lực khi chưa kịp hạ trọng tâm, bóng ra ngoài biên cuối.'
     }
   ];
 

@@ -100,7 +100,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
         {activeShot && (
           <div className="pointer-events-none absolute left-4 top-4 z-20 flex flex-wrap items-center gap-2">
             <span className="rounded-lg bg-slate-950/85 px-2.5 py-1 text-xs font-semibold text-lime-300 backdrop-blur border border-white/10">
-              {activeShot.player} · {activeShot.shotType}
+              {activeShot.player} · {activeShot.shotType} ({activeShot.hand || 'Thuận tay'})
             </span>
             <span className="rounded-lg bg-slate-950/85 px-2.5 py-1 text-xs text-slate-200 backdrop-blur border border-white/10">
               {activeShot.paceKmh} km/h · {activeShot.zone}

@@ -3,13 +3,13 @@ export type MatchFormat = 'singles' | 'doubles' | 'drills';
 export type ShotType =
   | 'Serve'
   | 'Return'
-  | '3rd Shot Drop'
-  | 'Dink'
   | 'Drive'
-  | 'Volley'
+  | 'Drop'
   | 'Reset'
+  | 'Dink'
   | 'Lob';
 
+export type ShotHand = 'Thuận tay' | 'Trái tay';
 export type ShotQuality = 'Xuất sắc' | 'Tốt' | 'Cần chỉnh';
 export type ShotOutcome = 'Winner' | 'In Play' | 'Lỗi kỹ thuật';
 export type CourtZone = 'Kitchen (NVZ)' | 'Transition' | 'Baseline';
@@ -19,6 +19,7 @@ export interface ShotEvent {
   timestampSec: number;
   player: string;
   shotType: ShotType;
+  hand: ShotHand;
   quality: ShotQuality;
   outcome: ShotOutcome;
   zone: CourtZone;
