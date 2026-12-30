@@ -38,12 +38,6 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   const [isPlaying, setIsPlaying] = useState(false);
   const [videoAspect, setVideoAspect] = useState<number>(16 / 9);
   const [showOverlay, setShowOverlay] = useState(true);
-  const [manualPopup, setManualPopup] = useState<{
-    player: string;
-    shotType: string;
-    outcome: string;
-    expiresAt: number;
-  } | null>(null);
 
   useEffect(() => {
     if (!isPlaying) return;
@@ -66,13 +60,6 @@ export const VideoStage: React.FC<VideoStageProps> = ({
       }
     }
   }, [seekToSec]);
-
-  useEffect(() => {
-    if (!manualPopup) return;
-    const remaining = Math.max(50, manualPopup.expiresAt - Date.now());
-    const timer = setTimeout(() => setManualPopup(null), remaining);
-    return () => clearTimeout(timer);
-  }, [manualPopup]);
 
   const activeShot =
     shots.find((s) => s.id === activeShotId) ||
@@ -120,37 +107,14 @@ export const VideoStage: React.FC<VideoStageProps> = ({
     ).length;
   };
 
-  const getActiveShotPopup = (playerId: string) => {
-    if (!isPlaying && manualPopup && manualPopup.player === playerId) {
-      return {
-        text: manualPopup.shotType.toUpperCase(),
-        outcome: manualPopup.outcome,
-        progress: 0.32
-      };
-    }
-
-    let latest: ShotEvent | null = null;
-    for (const s of shots) {
-      if (s.player !== playerId) continue;
+  const isPlayerHittingNow = (playerId: string) => {
+    return shots.some((s) => {
+      if (s.player !== playerId) return false;
       const dt = effectiveTime - s.timestampSec;
-      if (dt >= -0.04 && dt <= 0.78) {
-        if (!latest || s.timestampSec >= latest.timestampSec) {
-          latest = s;
-        }
-      }
-    }
-
-    if (!latest) return null;
-    const dt = effectiveTime - latest.timestampSec;
-    const progress = Math.min(1, Math.max(0, (dt + 0.04) / 0.82));
-    return {
-      text: latest.shotType.toUpperCase(),
-      outcome: latest.outcome,
-      progress
-    };
+      return dt >= -0.05 && dt <= 0.45;
+    });
   };
 
-  // Compute non-overlapping micro-badge coordinates right above each player's head
   const positionedOverlays = resolvedProfiles.map((prof) => {
     const pts = trackKeyframes?.[prof.id] || [];
     let pos = interpolateHeadPosition(pts, prof.anchorX, prof.anchorY, effectiveTime);
@@ -168,24 +132,24 @@ export const VideoStage: React.FC<VideoStageProps> = ({
 
     return {
       prof,
-      x: Math.min(0.94, Math.max(0.06, pos.x)),
-      y: Math.min(0.88, Math.max(0.08, pos.y))
+      x: Math.min(0.95, Math.max(0.05, pos.x)),
+      y: Math.min(0.88, Math.max(0.06, pos.y))
     };
   });
 
-  // Gently separate micro-badges horizontally if two players stand shoulder-to-shoulder
+  // Separate micro-dots slightly if two players are right next to each other
   for (let i = 0; i < positionedOverlays.length; i++) {
     for (let j = i + 1; j < positionedOverlays.length; j++) {
       const a = positionedOverlays[i];
       const b = positionedOverlays[j];
-      if (Math.abs(a.y - b.y) < 0.075 && Math.abs(a.x - b.x) < 0.075) {
+      if (Math.abs(a.y - b.y) < 0.06 && Math.abs(a.x - b.x) < 0.055) {
         const mid = (a.x + b.x) * 0.5;
         if (a.x <= b.x) {
-          a.x = Math.max(0.05, mid - 0.04);
-          b.x = Math.min(0.95, mid + 0.04);
+          a.x = Math.max(0.04, mid - 0.03);
+          b.x = Math.min(0.96, mid + 0.03);
         } else {
-          b.x = Math.max(0.05, mid - 0.04);
-          a.x = Math.min(0.95, mid + 0.04);
+          b.x = Math.max(0.04, mid - 0.03);
+          a.x = Math.min(0.96, mid + 0.03);
         }
       }
     }
@@ -202,18 +166,12 @@ export const VideoStage: React.FC<VideoStageProps> = ({
     }
   };
 
-  const triggerManualShotSelect = (shot: ShotEvent) => {
+  const handleMarkerClick = (shot: ShotEvent) => {
     onSelectShot(shot);
     setCurrentTime(shot.timestampSec);
     if (videoRef.current) {
       videoRef.current.currentTime = shot.timestampSec;
     }
-    setManualPopup({
-      player: shot.player,
-      shotType: shot.shotType,
-      outcome: shot.outcome,
-      expiresAt: Date.now() + 950
-    });
   };
 
   const markerColor = (shot: ShotEvent) => {
@@ -257,7 +215,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
               {activeShot?.thumbnailDataUrl ? (
                 <img
                   src={activeShot.thumbnailDataUrl}
-                  alt={activeShot.shotType}
+                  alt={activeShot.player}
                   className="absolute inset-0 h-full w-full object-cover opacity-45"
                 />
               ) : null}
@@ -267,90 +225,40 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                   Chế độ xem thông số đã lưu
                 </span>
                 <p className="text-xs sm:text-sm text-slate-300">
-                  Bấm vào từng mốc cú đánh trên thanh timeline để xem hiệu ứng popup cú đánh và số đếm từng người.
+                  Bấm vào từng mốc trên thanh timeline để xem số cú đánh tích lũy của từng người.
                 </p>
               </div>
             </div>
           )}
 
-          {/* Ultra-compact Over-Head Micro-Counters + Outlined Floating Shot Text */}
+          {/* Ultra-minimal Over-Head Counter (dot + number only, no box/popup clutter) */}
           {showOverlay &&
             positionedOverlays.map(({ prof, x, y }) => {
               const count = getPlayerShotCount(prof.id);
-              const popup = getActiveShotPopup(prof.id);
-              const isPopping = Boolean(popup);
-
-              let popupOpacity = 0;
-              let popupLiftPx = 0;
-              let popupScale = 1;
-              if (popup) {
-                const p = popup.progress;
-                if (p < 0.2) {
-                  const u = p / 0.2;
-                  popupOpacity = u;
-                  popupScale = 0.7 + 0.42 * u;
-                  popupLiftPx = -3 * u;
-                } else if (p < 0.65) {
-                  popupOpacity = 1;
-                  popupScale = 1.12 - ((p - 0.2) / 0.45) * 0.12;
-                  popupLiftPx = -3 - ((p - 0.2) / 0.45) * 9;
-                } else {
-                  const u = (p - 0.65) / 0.35;
-                  popupOpacity = Math.max(0, 1 - u);
-                  popupScale = 0.96;
-                  popupLiftPx = -12 - u * 10;
-                }
-              }
+              const hitting = isPlayerHittingNow(prof.id);
 
               return (
                 <div
                   key={prof.id}
                   style={{
                     left: `${x * 100}%`,
-                    top: `${y * 100}%`
+                    top: `${y * 100}%`,
+                    textShadow: '0 1px 3px rgba(0,0,0,0.98), 0 0 4px rgba(0,0,0,0.9)'
                   }}
-                  className="pointer-events-none absolute z-20 -translate-x-1/2 -translate-y-full flex flex-col items-center"
+                  className={`pointer-events-none absolute z-20 -translate-x-1/2 -translate-y-full flex items-center gap-1 rounded-full px-1 py-0 transition-transform duration-150 ${
+                    hitting ? 'scale-125 bg-slate-950/75' : 'bg-slate-950/35'
+                  }`}
                 >
-                  {/* Boxless Outlined Floating Shot Callout (DINK, DRIVE, DROP...) */}
-                  {popup && (
-                    <span
-                      style={{
-                        opacity: popupOpacity,
-                        transform: `translateY(${popupLiftPx}px) scale(${popupScale})`,
-                        color:
-                          popup.outcome === 'Winner'
-                            ? '#bef264'
-                            : popup.outcome === 'Lỗi kỹ thuật'
-                              ? '#fda4af'
-                              : prof.color,
-                        textShadow:
-                          '0 1px 3px rgba(0,0,0,0.98), 0 0 6px rgba(0,0,0,0.9)'
-                      }}
-                      className="mb-0.5 whitespace-nowrap text-[10px] sm:text-xs font-black tracking-wider uppercase leading-none"
-                    >
-                      {popup.text}
-                    </span>
-                  )}
-
-                  {/* Tiny Micro-Counter Capsule: Color Dot + Shot Count (never blocks players or court) */}
-                  <div
-                    style={{
-                      borderColor: isPopping ? prof.color : 'rgba(255,255,255,0.28)'
-                    }}
-                    className={`flex items-center gap-1 rounded-full border px-1.5 py-[1px] backdrop-blur-xs transition-transform duration-150 ${
-                      isPopping
-                        ? 'bg-slate-950/95 scale-110'
-                        : 'bg-slate-950/60'
-                    }`}
+                  <span
+                    style={{ backgroundColor: prof.color }}
+                    className="h-1.5 w-1.5 rounded-full shrink-0"
+                  />
+                  <span
+                    style={{ color: hitting ? prof.color : '#ffffff' }}
+                    className="text-[10px] sm:text-xs font-black leading-none tabular-nums"
                   >
-                    <span
-                      style={{ backgroundColor: prof.color }}
-                      className="h-1.5 w-1.5 sm:h-2 sm:w-2 rounded-full shrink-0"
-                    />
-                    <span className="text-[9px] sm:text-[11px] font-extrabold leading-tight text-white tabular-nums">
-                      {count}
-                    </span>
-                  </div>
+                    {count}
+                  </span>
                 </div>
               );
             })}
@@ -375,7 +283,6 @@ export const VideoStage: React.FC<VideoStageProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  setManualPopup(null);
                   if (videoRef.current) {
                     videoRef.current.currentTime = 0;
                     setCurrentTime(0);
@@ -405,7 +312,6 @@ export const VideoStage: React.FC<VideoStageProps> = ({
             </span>
           </div>
 
-          {/* Compact Color Legend matching the 4 micro-dots */}
           <div className="flex items-center gap-2.5 text-[11px]">
             {resolvedProfiles.map((p) => (
               <span key={p.id} className="inline-flex items-center gap-1 text-slate-300 font-semibold">
@@ -438,8 +344,8 @@ export const VideoStage: React.FC<VideoStageProps> = ({
               <button
                 key={shot.id}
                 type="button"
-                title={`${shot.timestampSec}s · ${shot.player} · ${shot.shotType}`}
-                onClick={() => triggerManualShotSelect(shot)}
+                title={`${shot.timestampSec}s · ${shot.player}`}
+                onClick={() => handleMarkerClick(shot)}
                 style={{ left: `${leftPct}%` }}
                 className={`absolute -translate-x-1/2 h-3 w-3 sm:h-3.5 sm:w-3.5 rounded-full ring-2 transition-transform hover:scale-125 ${markerColor(
                   shot

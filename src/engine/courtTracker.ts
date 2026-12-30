@@ -583,16 +583,16 @@ function extractFrameBlobsAndBall(
       const sbW = Math.max(expW * 0.75, sb.x1 - sb.x0);
       const sbH = Math.max(expH * 0.75, bottomY - topY);
 
-      // Measure motion in Left Wing, Right Wing, Upper Body, and Legs
-      const wingTop = Math.max(0.02, topY - sbH * 0.18);
-      const wingBot = Math.min(0.98, topY + sbH * 0.72);
+      // Measure motion in Left Wing, Right Wing, Upper Body, and Legs (tighter box to avoid teammate overlap)
+      const wingTop = Math.max(0.02, topY - sbH * 0.14);
+      const wingBot = Math.min(0.98, topY + sbH * 0.65);
 
       const leftWingMotion = sampleRegionMotion(
         motGrid,
         gw,
         gh,
-        cx - sbW * 1.25,
-        cx - sbW * 0.18,
+        cx - sbW * 0.92,
+        cx - sbW * 0.15,
         wingTop,
         wingBot
       );
@@ -600,8 +600,8 @@ function extractFrameBlobsAndBall(
         motGrid,
         gw,
         gh,
-        cx + sbW * 0.18,
-        cx + sbW * 1.25,
+        cx + sbW * 0.15,
+        cx + sbW * 0.92,
         wingTop,
         wingBot
       );
@@ -609,17 +609,17 @@ function extractFrameBlobsAndBall(
         motGrid,
         gw,
         gh,
-        cx - sbW * 0.45,
-        cx + sbW * 0.45,
-        Math.max(0.02, topY - sbH * 0.22),
-        topY + sbH * 0.48
+        cx - sbW * 0.38,
+        cx + sbW * 0.38,
+        Math.max(0.02, topY - sbH * 0.18),
+        topY + sbH * 0.45
       );
       const legMotion = sampleRegionMotion(
         motGrid,
         gw,
         gh,
-        cx - sbW * 0.45,
-        cx + sbW * 0.45,
+        cx - sbW * 0.38,
+        cx + sbW * 0.38,
         topY + sbH * 0.65,
         bottomY
       );
@@ -831,11 +831,12 @@ function stepTrack(
       tr.colorSig[c] = 0.86 * tr.colorSig[c] + 0.14 * det.colorSig[c];
     }
 
-    // Arm/paddle wing impulse minus walking leg motion
+    // Arm/paddle wing impulse minus walking leg motion and whole-body running translation
     const maxWing = Math.max(det.leftWingMotion, det.rightWingMotion);
+    const bodySpeed = Math.hypot(tr.vx, tr.vy);
     const swingImpulse = Math.max(
       0,
-      maxWing * 1.35 + det.upperMotion * 0.65 - det.legMotion * 0.45
+      maxWing * 1.45 + det.upperMotion * 0.55 - det.legMotion * 0.55 - bodySpeed * 0.08
     );
 
     // Near Team faces net (away from camera): rightWing (+x) is Forehand (Thuận tay), leftWing (-x) is Backhand (Trái tay)
