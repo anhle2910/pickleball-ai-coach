@@ -10,10 +10,18 @@ import type {
   ShotType
 } from '../types/match';
 
+export interface CourtPositionMap {
+  nearLeft: string;
+  nearRight: string;
+  farLeft: string;
+  farRight: string;
+}
+
 export interface AnalyzeOptions {
   title: string;
   matchType: MatchFormat;
   players: string[];
+  courtMap?: CourtPositionMap;
   geminiApiKey?: string;
   onProgress?: (pct: number, stage: string) => void;
 }
@@ -24,6 +32,12 @@ interface FrameSample {
   kitchenEnergy: number;
   transitionEnergy: number;
   baselineEnergy: number;
+  quadrantEnergy: {
+    nearLeft: number;
+    nearRight: number;
+    farLeft: number;
+    farRight: number;
+  };
   dataUrl: string;
 }
 
@@ -216,6 +230,10 @@ async function extractVideoSamples(
       let kitchenEnergy = 0;
       let transitionEnergy = 0;
       let baselineEnergy = 0;
+      let nearLeft = 0;
+      let nearRight = 0;
+      let farLeft = 0;
+      let farRight = 0;
 
       if (prevData) {
         for (let y = 0; y < h; y++) {
@@ -230,6 +248,14 @@ async function extractVideoSamples(
               if (y < h * 0.4) kitchenEnergy += diff;
               else if (y < h * 0.72) transitionEnergy += diff;
               else baselineEnergy += diff;
+
+              if (y >= h * 0.5) {
+                if (x < w * 0.5) nearLeft += diff;
+                else nearRight += diff;
+              } else {
+                if (x < w * 0.5) farLeft += diff;
+                else farRight += diff;
+              }
             }
           }
         }
@@ -249,6 +275,7 @@ async function extractVideoSamples(
         kitchenEnergy,
         transitionEnergy,
         baselineEnergy,
+        quadrantEnergy: { nearLeft, nearRight, farLeft, farRight },
         dataUrl
       });
 
@@ -264,14 +291,48 @@ async function extractVideoSamples(
   }
 }
 
+function resolvePlayerByQuadrant(
+  sample: FrameSample,
+  idx: number,
+  options: AnalyzeOptions
+): string {
+  const { courtMap, matchType, players } = options;
+  if (!courtMap) {
+    return players[idx % players.length] || 'Tôi';
+  }
+
+  const q = sample.quadrantEnergy;
+  if (matchType === 'drills') {
+    return courtMap.nearLeft || players[0] || 'Tôi';
+  }
+
+  if (matchType === 'singles') {
+    const nearEnergy = q.nearLeft + q.nearRight;
+    const farEnergy = q.farLeft + q.farRight;
+    return nearEnergy >= farEnergy
+      ? courtMap.nearLeft || players[0] || 'Tôi'
+      : courtMap.farLeft || players[1] || 'Đối thủ';
+  }
+
+  const entries: Array<[keyof CourtPositionMap, number]> = [
+    ['nearLeft', q.nearLeft],
+    ['nearRight', q.nearRight],
+    ['farLeft', q.farLeft],
+    ['farRight', q.farRight]
+  ];
+  entries.sort((a, b) => b[1] - a[1]);
+  const topKey = entries[0][0];
+  return courtMap[topKey] || players[idx % players.length] || 'Tôi';
+}
+
 function classifySampleToShot(
   sample: FrameSample,
   idx: number,
   totalPeaks: number,
-  players: string[],
+  options: AnalyzeOptions,
   avgMotion: number
 ): ShotEvent {
-  const player = players[idx % players.length] || 'Tôi';
+  const player = resolvePlayerByQuadrant(sample, idx, options);
   const ratio = sample.motionTotal / Math.max(avgMotion, 1);
 
   let zone: CourtZone = 'Transition';
@@ -349,7 +410,11 @@ async function analyzeWithGeminiVision(
 
   const parts: Array<Record<string, unknown>> = [
     {
-      text: `Bạn là huấn luyện viên Pickleball chuyên nghiệp. Hãy phân tích các khung hình trích xuất từ clip trận đấu "${options.title}" (thời lượng ${durationSec}s, thể thức: ${options.matchType}, người chơi: ${options.players.join(', ')}).
+      text: `Bạn là huấn luyện viên Pickleball chuyên nghiệp. Hãy phân tích các khung hình trích xuất từ clip trận đấu "${options.title}" (thời lượng ${durationSec}s, thể thức: ${options.matchType}, người chơi: ${options.players.join(', ')}${
+        options.courtMap
+          ? `, sơ đồ vị trí trên khung hình: Sân gần trái = ${options.courtMap.nearLeft}, Sân gần phải = ${options.courtMap.nearRight}, Sân xa trái = ${options.courtMap.farLeft}, Sân xa phải = ${options.courtMap.farRight}`
+          : ''
+      }).
 Trả về JSON thuần (không markdown) theo đúng schema:
 {
   "overallScore": number (0-100),
@@ -530,7 +595,7 @@ export async function analyzePickleballVideo(
   }
 
   const shots = peaks.slice(0, 24).map((sample, idx) =>
-    classifySampleToShot(sample, idx, Math.min(peaks.length, 24), options.players, avgMotion)
+    classifySampleToShot(sample, idx, Math.min(peaks.length, 24), options, avgMotion)
   );
 
   const metrics = computeMetricsFromShots(shots);
