@@ -698,6 +698,9 @@ export default function App() {
               videoUrl={videoUrl}
               durationSec={currentMatch.durationSec}
               shots={currentMatch.shots}
+              players={currentMatch.players}
+              matchType={currentMatch.matchType}
+              courtMap={courtMap}
               activeShotId={activeShotId}
               onSelectShot={handleSelectShot}
               seekToSec={seekToSec}

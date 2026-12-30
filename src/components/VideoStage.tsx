@@ -1,20 +1,33 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Play, Pause, RotateCcw, Sparkles, Clock } from 'lucide-react';
-import type { ShotEvent } from '../types/match';
+import type { MatchFormat, ShotEvent } from '../types/match';
+import type { CourtPositionMap } from '../engine/videoAnalyzer';
 
 interface VideoStageProps {
   videoUrl: string | null;
   durationSec: number;
   shots: ShotEvent[];
+  players: string[];
+  matchType: MatchFormat;
+  courtMap?: CourtPositionMap;
   activeShotId: string | null;
   onSelectShot: (shot: ShotEvent) => void;
   seekToSec: number | null;
+}
+
+interface PlayerOverlaySlot {
+  key: string;
+  name: string;
+  positionClass: string;
 }
 
 export const VideoStage: React.FC<VideoStageProps> = ({
   videoUrl,
   durationSec,
   shots,
+  players,
+  matchType,
+  courtMap,
   activeShotId,
   onSelectShot,
   seekToSec
@@ -24,9 +37,11 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   const [isPlaying, setIsPlaying] = useState(false);
 
   useEffect(() => {
-    if (seekToSec !== null && videoRef.current) {
-      videoRef.current.currentTime = seekToSec;
+    if (seekToSec !== null) {
       setCurrentTime(seekToSec);
+      if (videoRef.current) {
+        videoRef.current.currentTime = seekToSec;
+      }
     }
   }, [seekToSec]);
 
@@ -35,6 +50,70 @@ export const VideoStage: React.FC<VideoStageProps> = ({
     shots.find((s) => Math.abs(s.timestampSec - currentTime) < 1.0) ||
     shots[0] ||
     null;
+
+  const overlaySlots: PlayerOverlaySlot[] = useMemo(() => {
+    const nearLeft = courtMap?.nearLeft?.trim() || players[0] || 'Tôi';
+    const nearRight = courtMap?.nearRight?.trim() || players[1] || 'Đồng đội';
+    const farLeft = courtMap?.farLeft?.trim() || players[2] || players[1] || 'Đối thủ 1';
+    const farRight = courtMap?.farRight?.trim() || players[3] || 'Đối thủ 2';
+
+    if (matchType === 'drills') {
+      return [
+        {
+          key: 'nearLeft',
+          name: nearLeft,
+          positionClass: 'bottom-[28%] left-1/2 -translate-x-1/2'
+        }
+      ];
+    }
+
+    if (matchType === 'singles') {
+      return [
+        {
+          key: 'farLeft',
+          name: farLeft,
+          positionClass: 'top-[12%] left-1/2 -translate-x-1/2'
+        },
+        {
+          key: 'nearLeft',
+          name: nearLeft,
+          positionClass: 'bottom-[28%] left-1/2 -translate-x-1/2'
+        }
+      ];
+    }
+
+    return [
+      {
+        key: 'farLeft',
+        name: farLeft,
+        positionClass: 'top-[12%] left-[26%] -translate-x-1/2'
+      },
+      {
+        key: 'farRight',
+        name: farRight,
+        positionClass: 'top-[12%] right-[26%] translate-x-1/2'
+      },
+      {
+        key: 'nearLeft',
+        name: nearLeft,
+        positionClass: 'bottom-[28%] left-[24%] -translate-x-1/2'
+      },
+      {
+        key: 'nearRight',
+        name: nearRight,
+        positionClass: 'bottom-[28%] right-[24%] translate-x-1/2'
+      }
+    ];
+  }, [courtMap, matchType, players]);
+
+  const getPlayerShotCount = (playerName: string) => {
+    if (!videoUrl && currentTime === 0) {
+      return shots.filter((s) => s.player === playerName).length;
+    }
+    return shots.filter(
+      (s) => s.player === playerName && s.timestampSec <= currentTime + 0.15
+    ).length;
+  };
 
   const togglePlay = () => {
     if (!videoRef.current) return;
@@ -49,9 +128,9 @@ export const VideoStage: React.FC<VideoStageProps> = ({
 
   const handleMarkerClick = (shot: ShotEvent) => {
     onSelectShot(shot);
+    setCurrentTime(shot.timestampSec);
     if (videoRef.current) {
       videoRef.current.currentTime = shot.timestampSec;
-      setCurrentTime(shot.timestampSec);
     }
   };
 
@@ -90,34 +169,40 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                 Chế độ xem thông số đã lưu
               </span>
               <p className="text-sm text-slate-300">
-                Video gốc được xử lý trực tiếp trên thiết bị khi phân tích. Bạn vẫn có thể bấm
-                vào từng mốc cú đánh bên dưới để xem chi tiết kỹ thuật và khung hình trích xuất.
+                Bấm vào từng mốc cú đánh bên dưới để xem số cú đánh tích lũy và khung hình của từng người.
               </p>
             </div>
           </div>
         )}
 
-        {activeShot && (
-          <div className="pointer-events-none absolute left-4 top-4 z-20 flex flex-wrap items-center gap-2">
-            <span className="rounded-lg bg-slate-950/85 px-2.5 py-1 text-xs font-semibold text-lime-300 backdrop-blur border border-white/10">
-              {activeShot.player} · {activeShot.shotType} ({activeShot.hand || 'Thuận tay'})
-            </span>
-            <span className="rounded-lg bg-slate-950/85 px-2.5 py-1 text-xs text-slate-200 backdrop-blur border border-white/10">
-              {activeShot.paceKmh} km/h · {activeShot.zone}
-            </span>
-            <span
-              className={`rounded-lg px-2.5 py-1 text-xs font-medium backdrop-blur ${
-                activeShot.outcome === 'Winner'
-                  ? 'bg-lime-500/90 text-slate-950'
-                  : activeShot.outcome === 'Lỗi kỹ thuật'
-                    ? 'bg-rose-500/90 text-white'
-                    : 'bg-emerald-600/90 text-white'
+        {/* Per-player Name + Live Shot Count Overlays */}
+        {overlaySlots.map((slot) => {
+          const count = getPlayerShotCount(slot.name);
+          const isHittingNow =
+            activeShot?.player === slot.name &&
+            (!videoUrl || Math.abs(activeShot.timestampSec - currentTime) < 1.2);
+          return (
+            <div
+              key={slot.key}
+              className={`pointer-events-none absolute z-20 ${slot.positionClass} flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold backdrop-blur-md transition-all shadow-md ${
+                isHittingNow
+                  ? 'bg-lime-400 text-slate-950 ring-2 ring-white scale-105'
+                  : 'bg-slate-950/75 text-white border border-white/20'
               }`}
             >
-              {activeShot.outcome}
-            </span>
-          </div>
-        )}
+              <span className="truncate max-w-[90px]">{slot.name}</span>
+              <span
+                className={`inline-flex h-5 min-w-5 items-center justify-center rounded-full px-1.5 text-[11px] font-extrabold ${
+                  isHittingNow
+                    ? 'bg-slate-950 text-lime-300'
+                    : 'bg-emerald-500 text-slate-950'
+                }`}
+              >
+                {count}
+              </span>
+            </div>
+          );
+        })}
       </div>
 
       {/* Interactive Shot Timeline */}
