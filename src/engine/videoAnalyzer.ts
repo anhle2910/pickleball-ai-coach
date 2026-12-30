@@ -14,13 +14,12 @@ import type {
 } from '../types/match';
 import { extractAudioImpacts, type AudioAnalysisResult } from './audioDetector';
 import {
-  classifyPlayerZone,
   interpolateHeadPosition,
   PLAYER_COLORS,
-  trackPlayersAndExtractKinematics,
-  type PoseTrackingOutput,
-  type TrackedPlayer
-} from './poseTracker';
+  trackCourtPlayersAndBall,
+  type BallObs,
+  type CourtTrackingOutput
+} from './courtTracker';
 
 export interface AnalyzeOptions {
   title: string;
@@ -192,226 +191,261 @@ function buildImprovements(
   return tips;
 }
 
-interface PlayerFrameKinematics {
-  rawSwing: number;
-  normSwing: number;
-  activeArm: 'right' | 'left';
-  deltaY: number; // <0 upward lift, >0 downward smash/drive
-  contactYNorm: number; // 0 = shoulder, 1 = hip
-  hand: ShotHand;
-  zone: CourtZone;
+interface VerifiedBallPoint {
+  frameIdx: number;
+  time: number;
+  x: number;
+  y: number;
+  vy: number; // <0 moving Near->Far, >0 moving Far->Near
 }
 
-function computeAllPlayerKinematics(
-  players: TrackedPlayer[],
+/**
+ * Links frame-by-frame ball candidates into verified moving ball trajectory segments
+ * and finds direction reversals (Far apex = Far Team hit, Near apex = Near Team hit).
+ */
+function analyzeBallTrajectory(
+  ballFrames: Array<BallObs[]>,
   sampleTimes: number[]
-): PlayerFrameKinematics[][] {
-  const numFrames = sampleTimes.length;
-  const rawKin: PlayerFrameKinematics[][] = players.map((player) => {
-    const arr: PlayerFrameKinematics[] = [];
+): {
+  verifiedPoints: VerifiedBallPoint[];
+  nearTurnBonus: Float32Array;
+  farTurnBonus: Float32Array;
+  turnBallX: Float32Array;
+} {
+  const n = sampleTimes.length;
+  const nearTurnBonus = new Float32Array(n);
+  const farTurnBonus = new Float32Array(n);
+  const turnBallX = new Float32Array(n).fill(-1);
+  const verifiedPoints: VerifiedBallPoint[] = [];
 
-    for (let k = 0; k < numFrames; k++) {
-      const cur = player.frames[k];
-      const zone = classifyPlayerZone(cur.footY, player.profile.team, player);
+  for (let k = 1; k < n; k++) {
+    const dt = Math.max(0.04, sampleTimes[k] - sampleTimes[k - 1]);
+    const prevList = ballFrames[k - 1];
+    const curList = ballFrames[k];
+    if (prevList.length === 0 || curList.length === 0) continue;
 
-      if (!cur.matched || !cur.obs) {
-        arr.push({
-          rawSwing: 0,
-          normSwing: 0,
-          activeArm: 'right',
-          deltaY: 0,
-          contactYNorm: 0.55,
-          hand: 'Thuận tay',
-          zone
-        });
-        continue;
-      }
-
-      // Find nearest valid observation within -2..-1 and +1..+2 frames
-      let prevIdx = -1;
-      for (let p = k - 1; p >= Math.max(0, k - 2); p--) {
-        if (player.frames[p].matched && player.frames[p].obs) {
-          prevIdx = p;
-          break;
+    let bestPair: { cur: BallObs; prev: BallObs; dist: number } | null = null;
+    for (const c of curList) {
+      for (const p of prevList) {
+        const d = Math.hypot(c.x - p.x, c.y - p.y);
+        // Real ball flight step at ~10 FPS: moves at least 1.6% and at most 22% of frame
+        if (d >= 0.016 && d <= 0.22) {
+          if (!bestPair || d < bestPair.dist) {
+            bestPair = { cur: c, prev: p, dist: d };
+          }
         }
       }
-      let nextIdx = -1;
-      for (let n = k + 1; n <= Math.min(numFrames - 1, k + 2); n++) {
-        if (player.frames[n].matched && player.frames[n].obs) {
-          nextIdx = n;
-          break;
-        }
-      }
-
-      const obs = cur.obs;
-      let vR = 0;
-      let vL = 0;
-      let dyR = 0;
-      let dyL = 0;
-
-      if (prevIdx >= 0 && nextIdx >= 0) {
-        const pObs = player.frames[prevIdx].obs!;
-        const nObs = player.frames[nextIdx].obs!;
-        const dt = Math.max(0.08, sampleTimes[nextIdx] - sampleTimes[prevIdx]);
-        if (obs.wristVisR >= 0.24) {
-          vR =
-            (Math.hypot(obs.relRW.x - pObs.relRW.x, obs.relRW.y - pObs.relRW.y) +
-              Math.hypot(nObs.relRW.x - obs.relRW.x, nObs.relRW.y - obs.relRW.y)) /
-            dt;
-          dyR = nObs.relRW.y - pObs.relRW.y;
-        }
-        if (obs.wristVisL >= 0.24) {
-          vL =
-            (Math.hypot(obs.relLW.x - pObs.relLW.x, obs.relLW.y - pObs.relLW.y) +
-              Math.hypot(nObs.relLW.x - obs.relLW.x, nObs.relLW.y - obs.relLW.y)) /
-            dt;
-          dyL = nObs.relLW.y - pObs.relLW.y;
-        }
-      } else if (prevIdx >= 0) {
-        const pObs = player.frames[prevIdx].obs!;
-        const dt = Math.max(0.05, sampleTimes[k] - sampleTimes[prevIdx]);
-        if (obs.wristVisR >= 0.24) {
-          vR = Math.hypot(obs.relRW.x - pObs.relRW.x, obs.relRW.y - pObs.relRW.y) / dt;
-          dyR = obs.relRW.y - pObs.relRW.y;
-        }
-        if (obs.wristVisL >= 0.24) {
-          vL = Math.hypot(obs.relLW.x - pObs.relLW.x, obs.relLW.y - pObs.relLW.y) / dt;
-          dyL = obs.relLW.y - pObs.relLW.y;
-        }
-      }
-
-      const scoreR = vR + obs.paddleDiffR * 5.2;
-      const scoreL = vL + obs.paddleDiffL * 5.2;
-      const activeArm: 'right' | 'left' = scoreR >= scoreL * 0.88 ? 'right' : 'left';
-
-      const vMax = Math.max(vR, vL);
-      const vMin = Math.min(vR, vL);
-      const wristsDist = Math.hypot(
-        obs.relRW.x - obs.relLW.x,
-        obs.relRW.y - obs.relLW.y
-      );
-      const isTwoHanded = wristsDist < 0.65;
-
-      // Penalize symmetric two-arm running motion when wrists are far apart
-      let symmetryFactor = 1.0;
-      if (!isTwoHanded && vMax > 0.1 && vMin > 0.72 * vMax) {
-        symmetryFactor = 0.52;
-      }
-
-      const activeRel = activeArm === 'right' ? obs.relRW : obs.relLW;
-      const extension = Math.hypot(activeRel.x, activeRel.y - 0.35);
-      const extBonus = Math.max(0, extension - 0.52) * 0.55;
-      const paddlePeak = Math.max(obs.paddleDiffR, obs.paddleDiffL) * 6.0;
-
-      const rawSwing = (vMax * symmetryFactor + paddlePeak + extBonus);
-
-      // Camera-invariant anatomical Forehand vs Backhand:
-      // Right-hand dominant: wrist on anatomical left side of midline (anatProjR < -0.06) or 2H-backhand -> Trái tay
-      let hand: ShotHand = 'Thuận tay';
-      if (activeArm === 'right') {
-        if (obs.anatProjR < -0.06 || (isTwoHanded && obs.anatProjR < 0.08)) {
-          hand = 'Trái tay';
-        }
-      } else {
-        // Left-arm dominant swing
-        if (obs.anatProjL > 0.06) {
-          hand = 'Trái tay';
-        }
-      }
-
-      arr.push({
-        rawSwing,
-        normSwing: 0,
-        activeArm,
-        deltaY: activeArm === 'right' ? dyR : dyL,
-        contactYNorm: activeArm === 'right' ? obs.wristYNormR : obs.wristYNormL,
-        hand,
-        zone
-      });
     }
 
-    return arr;
-  });
-
-  // Compute global active scale so idle watching partners aren't artificially boosted
-  const allNonZero = rawKin
-    .flat()
-    .map((x) => x.rawSwing)
-    .filter((v) => v > 0.05)
-    .sort((a, b) => a - b);
-  const globalMed =
-    allNonZero.length > 0 ? allNonZero[Math.floor(allNonZero.length * 0.5)] : 1.0;
-  const globalQ80 =
-    allNonZero.length > 0 ? allNonZero[Math.floor(allNonZero.length * 0.8)] : 2.2;
-  const minScaleFloor = Math.max(0.55, (globalQ80 - globalMed) * 0.7);
-
-  for (let p = 0; p < players.length; p++) {
-    const vals = rawKin[p]
-      .map((x) => x.rawSwing)
-      .filter((v) => v > 0.02)
-      .sort((a, b) => a - b);
-    const med = vals.length > 0 ? vals[Math.floor(vals.length * 0.5)] : globalMed;
-    const devs = vals.map((v) => Math.abs(v - med)).sort((a, b) => a - b);
-    const mad =
-      devs.length > 0 ? devs[Math.floor(devs.length * 0.5)] * 1.4826 : minScaleFloor;
-    const denom = Math.max(mad, minScaleFloor);
-
-    for (let k = 0; k < numFrames; k++) {
-      rawKin[p][k].normSwing = Math.max(0, (rawKin[p][k].rawSwing - med * 0.75) / denom);
+    if (bestPair) {
+      const vy = (bestPair.cur.y - bestPair.prev.y) / dt;
+      verifiedPoints.push({
+        frameIdx: k,
+        time: sampleTimes[k],
+        x: bestPair.cur.x,
+        y: bestPair.cur.y,
+        vy
+      });
     }
   }
 
-  return rawKin;
+  // Detect Y-velocity sign reversals between consecutive verified ball segments
+  for (let i = 1; i < verifiedPoints.length; i++) {
+    const p0 = verifiedPoints[i - 1];
+    const p1 = verifiedPoints[i];
+    const gap = p1.time - p0.time;
+    if (gap > 0.75) continue;
+
+    // Ball was flying Near -> Far (vy < -0.07) and now flies Far -> Near (vy > +0.07) => Far Team hit!
+    if (p0.vy < -0.07 && p1.vy > 0.07) {
+      const midK = Math.round((p0.frameIdx + p1.frameIdx) * 0.5);
+      const bx = (p0.x + p1.x) * 0.5;
+      for (let d = -1; d <= 1; d++) {
+        const idx = midK + d;
+        if (idx >= 0 && idx < n) {
+          const w = d === 0 ? 1.15 : 0.75;
+          if (w > farTurnBonus[idx]) {
+            farTurnBonus[idx] = w;
+            turnBallX[idx] = bx;
+          }
+        }
+      }
+    }
+
+    // Ball was flying Far -> Near (vy > +0.07) and now flies Near -> Far (vy < -0.07) => Near Team hit!
+    if (p0.vy > 0.07 && p1.vy < -0.07) {
+      const midK = Math.round((p0.frameIdx + p1.frameIdx) * 0.5);
+      const bx = (p0.x + p1.x) * 0.5;
+      for (let d = -1; d <= 1; d++) {
+        const idx = midK + d;
+        if (idx >= 0 && idx < n) {
+          const w = d === 0 ? 1.15 : 0.75;
+          if (w > nearTurnBonus[idx]) {
+            nearTurnBonus[idx] = w;
+            turnBallX[idx] = bx;
+          }
+        }
+      }
+    }
+  }
+
+  return { verifiedPoints, nearTurnBonus, farTurnBonus, turnBallX };
+}
+
+/**
+ * Standardizes a 1D impulse curve by its own robust [P40..P90] dynamic range so
+ * small distant Far-Team silhouettes produce the exact same peak height as large Near-Team silhouettes.
+ */
+function standardizeSeries(raw: Float32Array): Float32Array {
+  const n = raw.length;
+  const out = new Float32Array(n);
+
+  // First extract local temporal prominence (sharp spike over ±4-frame rolling baseline)
+  const prom = new Float32Array(n);
+  for (let k = 0; k < n; k++) {
+    let bgSum = 0;
+    let bgCnt = 0;
+    for (let j = Math.max(0, k - 5); j <= Math.min(n - 1, k + 5); j++) {
+      if (Math.abs(j - k) <= 1) continue;
+      bgSum += raw[j];
+      bgCnt++;
+    }
+    const localBase = bgCnt > 0 ? bgSum / bgCnt : 0;
+    prom[k] = Math.max(0, raw[k] - localBase * 0.62);
+  }
+
+  const nonZero = Array.from(prom)
+    .filter((v) => v > 1e-5)
+    .sort((a, b) => a - b);
+  if (nonZero.length < 4) return out;
+
+  const p35 = nonZero[Math.floor(nonZero.length * 0.35)];
+  const p90 = nonZero[Math.floor(nonZero.length * 0.9)];
+  const scale = Math.max(0.008, p90 - p35);
+
+  for (let k = 0; k < n; k++) {
+    out[k] = Math.max(0, (prom[k] - p35 * 0.7) / scale);
+  }
+  return out;
 }
 
 function getThumbnailNearFrame(
   thumbnailsByFrame: Map<number, string>,
   k: number
 ): string | undefined {
-  for (let d = 0; d <= 3; d++) {
+  for (let d = 0; d <= 4; d++) {
     if (thumbnailsByFrame.has(k + d)) return thumbnailsByFrame.get(k + d);
     if (thumbnailsByFrame.has(k - d)) return thumbnailsByFrame.get(k - d);
   }
   return undefined;
 }
 
-function classifyBiomechanicalShot(
-  kin: PlayerFrameKinematics,
+interface SidePeakEvent {
+  time: number;
+  frameIdx: number;
+  side: 'near' | 'far';
+  score: number;
+  playerIdx: number;
+  strong: boolean;
+}
+
+function pickTeamPeaks(
+  signal: Float32Array,
+  sampleTimes: number[],
+  side: 'near' | 'far',
+  teamPlayerIndices: number[],
+  playerStdSwings: Float32Array[],
+  courtOut: CourtTrackingOutput,
+  turnBallX: Float32Array,
+  audioFlag: Uint8Array,
+  minGate: number
+): SidePeakEvent[] {
+  const n = sampleTimes.length;
+  const peaks: SidePeakEvent[] = [];
+  const minSameSideGapSec = 0.62; // Same team cannot hit two shots < 0.62s apart
+
+  for (let k = 1; k < n - 1; k++) {
+    const s = signal[k];
+    if (s < minGate) continue;
+    if (s < signal[k - 1] || s < signal[k + 1]) continue;
+
+    // Determine which tracked teammate actually swung / was at the ball
+    let bestP = teamPlayerIndices[0] ?? 0;
+    let bestPScore = -1;
+    const bx = turnBallX[k];
+
+    for (const pIdx of teamPlayerIndices) {
+      let sw = playerStdSwings[pIdx][k];
+      if (k > 0) sw = Math.max(sw, playerStdSwings[pIdx][k - 1] * 0.85);
+      if (k + 1 < n) sw = Math.max(sw, playerStdSwings[pIdx][k + 1] * 0.85);
+
+      // If ball turning point X is known, weight strongly toward the player right at the ball (even during poaching!)
+      let ballProxBonus = 0;
+      if (bx >= 0) {
+        const distToBall = Math.abs(courtOut.players[pIdx].frames[k].cx - bx);
+        ballProxBonus = Math.max(0, 1.1 - distToBall / 0.14);
+      }
+
+      const totalP = sw + ballProxBonus;
+      if (totalP > bestPScore) {
+        bestPScore = totalP;
+        bestP = pIdx;
+      }
+    }
+
+    const t = sampleTimes[k];
+    const ev: SidePeakEvent = {
+      time: t,
+      frameIdx: k,
+      side,
+      score: s,
+      playerIdx: bestP,
+      strong: s >= 1.35 || audioFlag[k] === 1 || bx >= 0
+    };
+
+    if (peaks.length > 0 && t - peaks[peaks.length - 1].time < minSameSideGapSec) {
+      if (ev.score > peaks[peaks.length - 1].score) {
+        peaks[peaks.length - 1] = ev;
+      }
+    } else {
+      peaks.push(ev);
+    }
+  }
+
+  return peaks;
+}
+
+function classifyCourtShotType(
+  zone: CourtZone,
+  swingScore: number,
+  verticalLift: number,
   shotInRallyIdx: number,
   rallyStartsFromBaseline: boolean,
   prevShotType: ShotType | null,
-  medianHitSwing: number
+  medianSwing: number,
+  hand: ShotHand
 ): { shotType: ShotType; paceKmh: number; note: string } {
-  const speedRatio = kin.normSwing / Math.max(0.8, medianHitSwing);
+  const ratio = swingScore / Math.max(0.65, medianSwing);
   let shotType: ShotType = 'Dink';
 
-  if (shotInRallyIdx === 0 && rallyStartsFromBaseline && kin.zone === 'Baseline') {
+  if (shotInRallyIdx === 0 && rallyStartsFromBaseline && zone === 'Baseline') {
     shotType = 'Serve';
   } else if (
     shotInRallyIdx === 1 &&
     prevShotType === 'Serve' &&
-    (kin.zone === 'Baseline' || kin.zone === 'Transition')
+    (zone === 'Baseline' || zone === 'Transition')
   ) {
     shotType = 'Return';
-  } else if (kin.deltaY < -0.42 && kin.contactYNorm <= 0.22) {
+  } else if (verticalLift > 0.014 && ratio >= 0.85) {
     shotType = 'Lob';
-  } else if (speedRatio >= 1.28 || (kin.zone === 'Baseline' && speedRatio >= 1.08)) {
+  } else if (ratio >= 1.24 || (zone === 'Baseline' && ratio >= 1.04)) {
     shotType = 'Drive';
-  } else if (kin.zone === 'Kitchen (NVZ)') {
-    if (prevShotType === 'Drive' && speedRatio < 1.05) {
-      shotType = 'Reset';
-    } else {
-      shotType = 'Dink';
-    }
-  } else if (kin.zone === 'Transition') {
-    if (prevShotType === 'Drive') {
-      shotType = 'Reset';
-    } else {
-      shotType = kin.deltaY < -0.08 ? 'Drop' : 'Reset';
-    }
+  } else if (zone === 'Kitchen (NVZ)') {
+    shotType = prevShotType === 'Drive' && ratio < 1.05 ? 'Reset' : 'Dink';
+  } else if (zone === 'Transition') {
+    shotType = prevShotType === 'Drive' ? 'Reset' : 'Drop';
   } else {
-    // Baseline after return
-    shotType = kin.deltaY < -0.28 && kin.contactYNorm <= 0.35 ? 'Lob' : 'Drop';
+    shotType = 'Drop';
   }
 
   const basePace: Record<ShotType, number> = {
@@ -420,195 +454,195 @@ function classifyBiomechanicalShot(
     Drive: 78,
     Drop: 36,
     Reset: 32,
-    Dink: 27,
+    Dink: 28,
     Lob: 44
   };
   const paceKmh = Math.min(
-    98,
-    Math.max(22, Math.round(basePace[shotType] + (speedRatio - 1) * 16))
+    96,
+    Math.max(22, Math.round(basePace[shotType] + (ratio - 1) * 15))
   );
 
-  const handLabel = kin.hand.toLowerCase();
+  const hText = hand.toLowerCase();
   const noteMap: Record<ShotType, string> = {
-    Serve: `Giao bóng ${handLabel} sâu về cuối sân mở đầu tình huống.`,
-    Return: `Trả giao bóng ${handLabel} sâu tạo thời gian dâng lên lưới.`,
-    Drive: `Drive ${handLabel} tốc độ cao tạo áp lực trực diện.`,
-    Drop: `Bỏ nhỏ (Drop) ${handLabel} vòng cung mềm đưa bóng vào vùng Kitchen.`,
-    Reset: `Chặn ${handLabel} giảm lực hóa giải bóng tấn công vào khu vực an toàn.`,
-    Dink: `Dink ${handLabel} kiểm soát bóng thấp qua mép lưới tại vạch Kitchen.`,
-    Lob: `Lốp bóng (Lob) ${handLabel} cao qua tầm với đối thủ trên lưới.`
+    Serve: `Giao bóng ${hText} sâu về cuối sân mở đầu pha bóng.`,
+    Return: `Trả giao bóng ${hText} sâu tạo thời gian tiến lên lưới.`,
+    Drive: `Drive ${hText} tốc độ cao gây áp lực trực diện.`,
+    Drop: `Bỏ nhỏ (Drop) ${hText} vòng cung mềm đưa bóng vào vùng Kitchen.`,
+    Reset: `Chặn ${hText} giảm lực hóa giải bóng tấn công vào khu vực an toàn.`,
+    Dink: `Dink ${hText} kiểm soát bóng thấp qua mép lưới tại vạch Kitchen.`,
+    Lob: `Lốp bóng (Lob) ${hText} cao qua đầu đối thủ trên lưới.`
   };
 
   return { shotType, paceKmh, note: noteMap[shotType] };
 }
 
-interface CandidateHit {
-  time: number;
-  frameIdx: number;
-  nearScore: number;
-  farScore: number;
-  nearBestPlayerIdx: number;
-  farBestPlayerIdx: number;
-  hasAudioPop: boolean;
-}
-
-function solveShotsFromPoseAndAudio(
-  poseOut: PoseTrackingOutput,
+function solveShotsFromCourtAndAudio(
+  courtOut: CourtTrackingOutput,
   audio: AudioAnalysisResult,
   matchType: MatchFormat
 ): ShotEvent[] {
-  const { players, sampleTimes, thumbnailsByFrame } = poseOut;
-  const numFrames = sampleTimes.length;
-  if (numFrames === 0 || players.length === 0) return [];
+  const { players, sampleTimes, ballFrames, thumbnailsByFrame } = courtOut;
+  const n = sampleTimes.length;
+  if (n === 0 || players.length === 0) return [];
 
-  const kin = computeAllPlayerKinematics(players, sampleTimes);
+  // Standardize each player's raw swing series
+  const playerRawSwings = players.map((p) => {
+    const arr = new Float32Array(n);
+    for (let k = 0; k < n; k++) arr[k] = p.frames[k].swingImpulse;
+    return arr;
+  });
 
   const nearIndices = players
-    .map((p, idx) => (p.profile.team === 'near' ? idx : -1))
+    .map((p, i) => (p.profile.team === 'near' ? i : -1))
     .filter((i) => i >= 0);
   const farIndices = players
-    .map((p, idx) => (p.profile.team === 'far' ? idx : -1))
+    .map((p, i) => (p.profile.team === 'far' ? i : -1))
     .filter((i) => i >= 0);
 
-  // Audio bonus per frame (±0.13s tolerance)
-  const audioBonus = new Float32Array(numFrames);
-  const audioFlag = new Uint8Array(numFrames);
+  // Standardize within each team so an idle partner isn't boosted above an active hitter,
+  // while Far Team and Near Team are equalized in scale!
+  const standardizeTeamPlayers = (teamIdxs: number[]): Float32Array[] => {
+    const teamRawMax = new Float32Array(n);
+    for (let k = 0; k < n; k++) {
+      let mx = 0;
+      for (const idx of teamIdxs) {
+        if (playerRawSwings[idx][k] > mx) mx = playerRawSwings[idx][k];
+      }
+      teamRawMax[k] = mx;
+    }
+    const teamStd = standardizeSeries(teamRawMax);
+
+    return teamIdxs.map((pIdx) => {
+      const pOut = new Float32Array(n);
+      for (let k = 0; k < n; k++) {
+        const ratio =
+          teamRawMax[k] > 1e-5 ? playerRawSwings[pIdx][k] / teamRawMax[k] : 0;
+        pOut[k] = teamStd[k] * ratio;
+      }
+      return pOut;
+    });
+  };
+
+  const playerStdSwings: Float32Array[] = new Array(players.length);
+  const nearStdList = standardizeTeamPlayers(nearIndices);
+  nearIndices.forEach((pIdx, i) => {
+    playerStdSwings[pIdx] = nearStdList[i];
+  });
+  if (farIndices.length > 0) {
+    const farStdList = standardizeTeamPlayers(farIndices);
+    farIndices.forEach((pIdx, i) => {
+      playerStdSwings[pIdx] = farStdList[i];
+    });
+  }
+
+  const { verifiedPoints, nearTurnBonus, farTurnBonus, turnBallX } =
+    analyzeBallTrajectory(ballFrames, sampleTimes);
+
+  // Audio pop alignment
+  const audioBonus = new Float32Array(n);
+  const audioFlag = new Uint8Array(n);
   for (const imp of audio.impacts) {
     let bestK = 0;
-    let bestDist = Infinity;
-    for (let k = 0; k < numFrames; k++) {
+    let bestD = Infinity;
+    for (let k = 0; k < n; k++) {
       const d = Math.abs(sampleTimes[k] - imp.time);
-      if (d < bestDist) {
-        bestDist = d;
+      if (d < bestD) {
+        bestD = d;
         bestK = k;
       }
     }
-    if (bestDist <= 0.16) {
-      audioBonus[bestK] = Math.max(audioBonus[bestK], 1.35 * imp.strength + 0.55);
+    if (bestD <= 0.14) {
+      audioBonus[bestK] = Math.max(audioBonus[bestK], 0.95 * imp.strength + 0.35);
       audioFlag[bestK] = 1;
     }
   }
 
-  // Team swing score at each frame (looking at ±1 frame local max for exact audio alignment)
-  const getBestOnTeam = (teamIdxs: number[], k: number) => {
-    let bestScore = 0;
-    let bestP = teamIdxs[0] ?? 0;
-    for (const pIdx of teamIdxs) {
-      let localSwing = kin[pIdx][k].normSwing;
-      if (k > 0) localSwing = Math.max(localSwing, kin[pIdx][k - 1].normSwing * 0.88);
-      if (k + 1 < numFrames) {
-        localSwing = Math.max(localSwing, kin[pIdx][k + 1].normSwing * 0.88);
-      }
-      if (localSwing > bestScore) {
-        bestScore = localSwing;
-        bestP = pIdx;
-      }
-    }
-    return { bestScore, bestP };
-  };
+  // Live-rally envelope: boost frames during active ball flight or rhythmic exchange
+  const nearSignal = new Float32Array(n);
+  const farSignal = new Float32Array(n);
 
-  // Build candidate moments from either verified audio pops (with active center-court pose) or strong pose swing peaks
-  const frameCombined = new Float32Array(numFrames);
-  const nearTeamArr: Array<{ bestScore: number; bestP: number }> = [];
-  const farTeamArr: Array<{ bestScore: number; bestP: number }> = [];
+  for (let k = 0; k < n; k++) {
+    let nearSw = 0;
+    for (const i of nearIndices) nearSw = Math.max(nearSw, playerStdSwings[i][k]);
+    let farSw = 0;
+    for (const i of farIndices) farSw = Math.max(farSw, playerStdSwings[i][k]);
 
-  for (let k = 0; k < numFrames; k++) {
-    const nearRes = getBestOnTeam(nearIndices, k);
-    const farRes =
-      farIndices.length > 0 ? getBestOnTeam(farIndices, k) : { bestScore: 0, bestP: 0 };
-    nearTeamArr.push(nearRes);
-    farTeamArr.push(farRes);
-
-    const maxPose = Math.max(nearRes.bestScore, farRes.bestScore);
-    // Gate out adjacent-court audio pops when NO center-court player is moving their paddle arm!
-    const gatedAudio = maxPose >= 0.42 ? audioBonus[k] : 0;
-    frameCombined[k] = maxPose + gatedAudio;
+    nearSignal[k] =
+      nearSw + nearTurnBonus[k] + (nearSw >= 0.35 ? audioBonus[k] : 0);
+    farSignal[k] =
+      farSw + farTurnBonus[k] + (farSw >= 0.35 ? audioBonus[k] : 0);
   }
 
-  const candidates: CandidateHit[] = [];
-  const minPeakGate = audio.hasReliableAudio ? 1.05 : 0.92;
+  // Pick independent candidate peaks on Near Team and Far Team
+  const minGate = 0.56;
+  const nearPeaks = pickTeamPeaks(
+    nearSignal,
+    sampleTimes,
+    'near',
+    nearIndices,
+    playerStdSwings,
+    courtOut,
+    turnBallX,
+    audioFlag,
+    minGate
+  );
+  const farPeaks =
+    farIndices.length > 0
+      ? pickTeamPeaks(
+          farSignal,
+          sampleTimes,
+          'far',
+          farIndices,
+          playerStdSwings,
+          courtOut,
+          turnBallX,
+          audioFlag,
+          minGate
+        )
+      : [];
 
-  for (let k = 1; k < numFrames - 1; k++) {
-    const s = frameCombined[k];
-    const isLocalMax = s >= frameCombined[k - 1] && s >= frameCombined[k + 1];
-    if (!isLocalMax && audioFlag[k] === 0) continue;
-    if (s < minPeakGate) continue;
+  let allEvents = [...nearPeaks, ...farPeaks].sort((a, b) => a.time - b.time);
 
-    const t = sampleTimes[k];
-    const cand: CandidateHit = {
-      time: t,
-      frameIdx: k,
-      nearScore:
-        nearTeamArr[k].bestScore +
-        (nearTeamArr[k].bestScore >= 0.38 ? audioBonus[k] : 0),
-      farScore:
-        farTeamArr[k].bestScore +
-        (farTeamArr[k].bestScore >= 0.38 ? audioBonus[k] : 0),
-      nearBestPlayerIdx: nearTeamArr[k].bestP,
-      farBestPlayerIdx: farTeamArr[k].bestP,
-      hasAudioPop: audioFlag[k] === 1 && Math.max(nearTeamArr[k].bestScore, farTeamArr[k].bestScore) >= 0.42
-    };
-
-    if (candidates.length > 0 && t - candidates[candidates.length - 1].time < 0.34) {
-      const prev = candidates[candidates.length - 1];
-      if (
-        Math.max(cand.nearScore, cand.farScore) >
-        Math.max(prev.nearScore, prev.farScore)
-      ) {
-        candidates[candidates.length - 1] = cand;
-      }
-    } else {
-      candidates.push(cand);
-    }
-  }
-
-  // Fallback only if zero candidates passed threshold: take single strongest frame
-  if (candidates.length === 0) {
-    let bestK = 0;
-    for (let k = 1; k < numFrames; k++) {
-      if (frameCombined[k] > frameCombined[bestK]) bestK = k;
-    }
-    candidates.push({
-      time: sampleTimes[bestK],
-      frameIdx: bestK,
-      nearScore: nearTeamArr[bestK].bestScore,
-      farScore: farTeamArr[bestK].bestScore,
-      nearBestPlayerIdx: nearTeamArr[bestK].bestP,
-      farBestPlayerIdx: farTeamArr[bestK].bestP,
-      hasAudioPop: false
+  // Filter out isolated dead-ball walk twitches if verified ball flight exists elsewhere
+  if (verifiedPoints.length >= 4) {
+    allEvents = allEvents.filter((ev) => {
+      const hasNearbyBall = verifiedPoints.some(
+        (bp) => Math.abs(bp.time - ev.time) <= 2.2
+      );
+      return hasNearbyBall || ev.score >= 1.45;
     });
   }
 
-  // Segment candidates into distinct rallies separated by dead-ball gaps >= 2.75s
-  const rallies: CandidateHit[][] = [];
-  for (const c of candidates) {
+  if (allEvents.length === 0) {
+    return [];
+  }
+
+  // Segment into rallies by dead-ball gaps >= 2.8s
+  const rallies: SidePeakEvent[][] = [];
+  for (const ev of allEvents) {
     if (
       rallies.length === 0 ||
-      c.time - rallies[rallies.length - 1][rallies[rallies.length - 1].length - 1].time >= 2.75
+      ev.time - rallies[rallies.length - 1][rallies[rallies.length - 1].length - 1].time >= 2.8
     ) {
-      rallies.push([c]);
+      rallies.push([ev]);
     } else {
-      rallies[rallies.length - 1].push(c);
+      rallies[rallies.length - 1].push(ev);
     }
   }
 
-  interface ChosenHit {
-    cand: CandidateHit;
-    side: 'near' | 'far';
-    playerIdx: number;
+  interface SelectedShotHit {
+    ev: SidePeakEvent;
     shotInRallyIdx: number;
     isRallyEnd: boolean;
   }
 
-  const chosenHits: ChosenHit[] = [];
+  const selectedHits: SelectedShotHit[] = [];
 
   for (const rally of rallies) {
     if (matchType === 'drills') {
-      rally.forEach((c, idx) => {
-        chosenHits.push({
-          cand: c,
-          side: 'near',
-          playerIdx: c.nearBestPlayerIdx,
+      rally.forEach((ev, idx) => {
+        selectedHits.push({
+          ev,
           shotInRallyIdx: idx,
           isRallyEnd: idx === rally.length - 1
         });
@@ -616,171 +650,138 @@ function solveShotsFromPoseAndAudio(
       continue;
     }
 
-    // Viterbi Dynamic Programming for globally optimal Near <-> Far alternating rally sequence!
+    // Viterbi Dynamic Programming over strictly alternating Near <-> Far team peaks
     const m = rally.length;
-    const dpNear = new Float64Array(m).fill(-1e9);
-    const dpFar = new Float64Array(m).fill(-1e9);
-    const parentNear = new Int32Array(m).fill(-1);
-    const parentFar = new Int32Array(m).fill(-1);
-
-    const strongHitFlags = rally.map(
-      (c) => c.hasAudioPop || Math.max(c.nearScore, c.farScore) >= 1.85
-    );
+    const dp = new Float64Array(m).fill(-1e9);
+    const parent = new Int32Array(m).fill(-1);
 
     for (let i = 0; i < m; i++) {
-      // Allow starting rally at i (penalize skipping earlier strong hits)
-      let skippedBefore = 0;
+      let skippedStrongBefore = 0;
       for (let s = 0; s < i; s++) {
-        if (strongHitFlags[s]) skippedBefore++;
+        if (rally[s].strong && rally[i].time - rally[s].time > 0.35) {
+          skippedStrongBefore++;
+        }
       }
-      if (rally[i].nearScore >= 0.45) {
-        dpNear[i] = rally[i].nearScore - skippedBefore * 1.15;
-      }
-      if (rally[i].farScore >= 0.45) {
-        dpFar[i] = rally[i].farScore - skippedBefore * 1.15;
-      }
+      dp[i] = rally[i].score - skippedStrongBefore * 0.85;
 
       for (let j = 0; j < i; j++) {
+        if (rally[j].side === rally[i].side) continue;
         const dt = rally[i].time - rally[j].time;
-        if (dt < 0.36 || dt > 2.65) continue;
+        if (dt < 0.34 || dt > 2.65) continue;
 
-        let flightBonus = 0.1;
-        if (dt >= 0.52 && dt <= 1.75) flightBonus = 0.42;
-        else if (dt > 1.75 && dt <= 2.35) flightBonus = 0.18;
+        // Reward realistic Pickleball cross-net ball flight intervals (0.48s .. 1.75s)
+        let flightReward = 0.22;
+        if (dt >= 0.48 && dt <= 1.75) flightReward = 0.55;
+        else if (dt > 1.75 && dt <= 2.35) flightReward = 0.28;
 
         let skippedBetween = 0;
         for (let s = j + 1; s < i; s++) {
-          if (strongHitFlags[s]) skippedBetween++;
-        }
-        const skipPenalty = skippedBetween * 1.1;
-
-        // Far(j) -> Near(i)
-        if (rally[i].nearScore >= 0.38 && dpFar[j] > -1e8) {
-          const candScore = dpFar[j] + rally[i].nearScore + flightBonus - skipPenalty;
-          if (candScore > dpNear[i]) {
-            dpNear[i] = candScore;
-            parentNear[i] = j;
+          if (
+            rally[s].strong &&
+            rally[s].time - rally[j].time >= 0.38 &&
+            rally[i].time - rally[s].time >= 0.38
+          ) {
+            skippedBetween++;
           }
         }
 
-        // Near(j) -> Far(i)
-        if (rally[i].farScore >= 0.38 && dpNear[j] > -1e8) {
-          const candScore = dpNear[j] + rally[i].farScore + flightBonus - skipPenalty;
-          if (candScore > dpFar[i]) {
-            dpFar[i] = candScore;
-            parentFar[i] = j;
-          }
+        const cand = dp[j] + rally[i].score + flightReward - skippedBetween * 0.8;
+        if (cand > dp[i]) {
+          dp[i] = cand;
+          parent[i] = j;
         }
       }
     }
 
-    // Find best ending state (penalizing trailing skipped strong hits)
-    let bestEndIdx = 0;
-    let bestEndSide: 'near' | 'far' =
-      rally[0].nearScore >= rally[0].farScore ? 'near' : 'far';
-    let bestTotal = -1e9;
-
+    let bestEnd = 0;
+    let bestVal = -1e9;
     for (let i = 0; i < m; i++) {
       let skippedAfter = 0;
       for (let s = i + 1; s < m; s++) {
-        if (strongHitFlags[s]) skippedAfter++;
+        if (rally[s].strong && rally[s].time - rally[i].time >= 0.38) {
+          skippedAfter++;
+        }
       }
-      const nVal = dpNear[i] - skippedAfter * 1.15;
-      if (nVal > bestTotal) {
-        bestTotal = nVal;
-        bestEndIdx = i;
-        bestEndSide = 'near';
-      }
-      const fVal = dpFar[i] - skippedAfter * 1.15;
-      if (fVal > bestTotal) {
-        bestTotal = fVal;
-        bestEndIdx = i;
-        bestEndSide = 'far';
+      const val = dp[i] - skippedAfter * 0.85;
+      if (val > bestVal) {
+        bestVal = val;
+        bestEnd = i;
       }
     }
 
-    const seq: Array<{ idx: number; side: 'near' | 'far' }> = [];
-    let curIdx = bestEndIdx;
-    let curSide: 'near' | 'far' = bestEndSide;
-    while (curIdx >= 0) {
-      seq.push({ idx: curIdx, side: curSide });
-      const nextIdx = curSide === 'near' ? parentNear[curIdx] : parentFar[curIdx];
-      curSide = curSide === 'near' ? 'far' : 'near';
-      curIdx = nextIdx;
+    const chain: SidePeakEvent[] = [];
+    let cur = bestEnd;
+    while (cur >= 0) {
+      chain.push(rally[cur]);
+      cur = parent[cur];
     }
-    seq.reverse();
+    chain.reverse();
 
-    seq.forEach((stepItem, rIdx) => {
-      const c = rally[stepItem.idx];
-      const pIdx =
-        stepItem.side === 'near' ? c.nearBestPlayerIdx : c.farBestPlayerIdx;
-      chosenHits.push({
-        cand: c,
-        side: stepItem.side,
-        playerIdx: pIdx,
+    chain.forEach((ev, rIdx) => {
+      selectedHits.push({
+        ev,
         shotInRallyIdx: rIdx,
-        isRallyEnd: rIdx === seq.length - 1
+        isRallyEnd: rIdx === chain.length - 1
       });
     });
   }
 
-  // Median swing across chosen hits for relative shot-type pace scaling
-  const swingVals = chosenHits
-    .map((h) => kin[h.playerIdx][h.cand.frameIdx].normSwing)
-    .sort((a, b) => a - b);
-  const medianHitSwing =
-    swingVals.length > 0 ? swingVals[Math.floor(swingVals.length * 0.5)] : 1.2;
+  const hitScores = selectedHits.map((h) => h.ev.score).sort((a, b) => a - b);
+  const medianSwing =
+    hitScores.length > 0 ? hitScores[hitScores.length >> 1] : 1.0;
 
   const shots: ShotEvent[] = [];
   let rallyStartsFromBaseline = false;
   let prevShotType: ShotType | null = null;
 
-  chosenHits.forEach((h, idx) => {
-    const pKin = kin[h.playerIdx][h.cand.frameIdx];
-    const pTrack = players[h.playerIdx];
-    const pFrame = pTrack.frames[h.cand.frameIdx];
+  selectedHits.forEach((h, idx) => {
+    const pTrack = players[h.ev.playerIdx];
+    const pFrame = pTrack.frames[h.ev.frameIdx];
 
     if (h.shotInRallyIdx === 0) {
-      rallyStartsFromBaseline = pKin.zone === 'Baseline';
+      rallyStartsFromBaseline = pFrame.zone === 'Baseline';
       prevShotType = null;
     }
 
-    const { shotType, paceKmh, note } = classifyBiomechanicalShot(
-      pKin,
+    const { shotType, paceKmh, note } = classifyCourtShotType(
+      pFrame.zone,
+      h.ev.score,
+      pFrame.verticalLift,
       h.shotInRallyIdx,
       rallyStartsFromBaseline,
       prevShotType,
-      medianHitSwing
+      medianSwing,
+      pFrame.hand
     );
     prevShotType = shotType;
 
+    const ratio = h.ev.score / Math.max(0.65, medianSwing);
     let outcome: ShotOutcome = 'In Play';
     let quality: ShotQuality = 'Tốt';
-    const ratio = pKin.normSwing / Math.max(0.8, medianHitSwing);
 
     if (h.isRallyEnd) {
-      outcome = ratio < 0.78 ? 'Lỗi kỹ thuật' : 'Winner';
+      outcome = ratio < 0.82 ? 'Lỗi kỹ thuật' : 'Winner';
       quality = outcome === 'Winner' ? 'Xuất sắc' : 'Cần chỉnh';
-    } else if (ratio >= 1.12 || shotType === 'Drop' || shotType === 'Reset') {
+    } else if (ratio >= 1.15 || shotType === 'Drop' || shotType === 'Reset') {
       quality = 'Xuất sắc';
-    } else if (ratio < 0.65) {
+    } else if (ratio < 0.7) {
       quality = 'Cần chỉnh';
     }
 
     shots.push({
       id: `shot-${idx + 1}`,
-      timestampSec: Number(h.cand.time.toFixed(1)),
+      timestampSec: Number(h.ev.time.toFixed(1)),
       player: pTrack.profile.id,
       shotType,
-      hand: pKin.hand,
+      hand: pFrame.hand,
       quality,
       outcome,
-      zone: pKin.zone,
+      zone: pFrame.zone,
       paceKmh,
       note,
       hitX: Number(pFrame.headX.toFixed(3)),
       hitY: Number(pFrame.headY.toFixed(3)),
-      thumbnailDataUrl: getThumbnailNearFrame(thumbnailsByFrame, h.cand.frameIdx)
+      thumbnailDataUrl: getThumbnailNearFrame(thumbnailsByFrame, h.ev.frameIdx)
     });
   });
 
@@ -816,20 +817,20 @@ function buildAnnotatedReferenceFrame(
         return;
       }
       ctx.drawImage(img, 0, 0);
-      ctx.font = 'bold 16px sans-serif';
+      ctx.font = 'bold 14px sans-serif';
       ctx.textAlign = 'center';
       for (const p of profiles) {
         const x = p.anchorX * canvas.width;
-        const y = Math.max(20, p.anchorY * canvas.height);
+        const y = Math.max(16, p.anchorY * canvas.height);
         ctx.fillStyle = '#0f172a';
         ctx.beginPath();
-        ctx.roundRect(x - 22, y - 14, 44, 24, 10);
+        ctx.roundRect(x - 18, y - 12, 36, 20, 8);
         ctx.fill();
         ctx.strokeStyle = p.color;
-        ctx.lineWidth = 2.5;
+        ctx.lineWidth = 2;
         ctx.stroke();
         ctx.fillStyle = p.color;
-        ctx.fillText(p.id, x, y + 4);
+        ctx.fillText(p.id, x, y + 3);
       }
       resolve(canvas.toDataURL('image/jpeg', 0.8).split(',')[1] || null);
     };
@@ -840,23 +841,23 @@ function buildAnnotatedReferenceFrame(
 
 async function analyzeWithGeminiVision(
   file: File,
-  poseOut: PoseTrackingOutput,
+  courtOut: CourtTrackingOutput,
   profiles: PlayerProfile[],
   trackKeyframes: Record<string, PlayerTrackPoint[]>,
   options: AnalyzeOptions
 ): Promise<Omit<MatchAnalysis, 'ownerId' | 'ownerName' | 'createdAt'>> {
   const playerIds = profiles.map((p) => p.id);
-  const firstThumb = poseOut.thumbnailsByFrame.get(0);
+  const firstThumb = courtOut.thumbnailsByFrame.get(0);
   const annotatedRefBase64 = await buildAnnotatedReferenceFrame(firstThumb, profiles);
 
   const parts: Array<Record<string, unknown>> = [
     {
-      text: `Bạn là huấn luyện viên Pickleball chuyên nghiệp. Hãy xem video trận đấu "${options.title}" (thời lượng ${poseOut.durationSec}s, thể thức: ${options.matchType}).
-Trong ảnh tham chiếu đính kèm, từng người chơi trên SÂN CHÍNH GIỮA đã được đánh dấu mã định danh ngay trên đầu gồm: ${playerIds.join(', ')}.
+      text: `Bạn là huấn luyện viên Pickleball chuyên nghiệp. Hãy xem toàn bộ video trận đấu "${options.title}" (thời lượng ${courtOut.durationSec}s, thể thức: ${options.matchType}).
+Trong ảnh tham chiếu đính kèm, từng người chơi trên SÂN CHÍNH GIỮA đã được gắn mã định danh: ${playerIds.join(', ')}.
 QUY TẮC BẮT BUỘC:
-1. CHỈ phân tích trận đấu ở SÂN CHÍNH GIỮA, BỎ QUA hoàn toàn người và bóng ở các sân bên cạnh.
-2. Theo dõi ĐÚNG TỪNG NGƯỜI (${playerIds.join(', ')}) theo ngoại hình/trang phục trong suốt pha bóng — lưu ý một người có thể nhoài sang phần sân của đồng đội (poach) để đánh bóng, phải gán đúng cho người thực sự chạm vợt vào bóng.
-3. Mỗi tình huống (rally) chỉ có tối đa 1 điểm kết thúc (Winner hoặc Lỗi kỹ thuật) ở cú đánh cuối cùng; các cú đánh trước đó trong rally là "In Play".
+1. CHỈ phân tích trận đấu ở SÂN CHÍNH GIỮA, BỎ QUA hoàn toàn người ngồi ghế nghỉ và các sân bên cạnh.
+2. Ghi nhận ĐẦY ĐỦ tất cả các cú chạm vợt trong từng pha bóng, theo dõi ĐÚNG TỪNG NGƯỜI (${playerIds.join(', ')}) kể cả khi một người nhoài sang ô đồng đội (poach) để đánh bóng.
+3. Mỗi tình huống (rally) chỉ có tối đa 1 điểm kết thúc (Winner hoặc Lỗi kỹ thuật) ở cú đánh cuối cùng; các cú đánh trước đó là "In Play".
 4. Phân loại đúng 1 trong 7 cú đánh chuẩn: Serve, Return, Drive, Drop, Reset, Dink, Lob và xác định "hand" là "Thuận tay" hoặc "Trái tay".
 Trả về JSON thuần (không markdown):
 {
@@ -896,8 +897,7 @@ Trả về JSON thuần (không markdown):
     });
   }
 
-  // Send native inline video if <= 15 MB, otherwise dense sampled frames
-  if (file.size <= 15 * 1024 * 1024) {
+  if (file.size <= 16 * 1024 * 1024) {
     const videoBase64 = await fileToBase64(file);
     parts.push({
       inline_data: {
@@ -906,13 +906,13 @@ Trả về JSON thuần (không markdown):
       }
     });
   } else {
-    const thumbEntries = Array.from(poseOut.thumbnailsByFrame.entries());
-    const stride = Math.max(1, Math.floor(thumbEntries.length / 14));
+    const thumbEntries = Array.from(courtOut.thumbnailsByFrame.entries());
+    const stride = Math.max(1, Math.floor(thumbEntries.length / 16));
     for (let i = 0; i < thumbEntries.length; i += stride) {
       const [fIdx, url] = thumbEntries[i];
       const b64 = url.split(',')[1];
       if (b64) {
-        parts.push({ text: `Khung hình tại ${poseOut.sampleTimes[fIdx]}s:` });
+        parts.push({ text: `Khung hình tại ${courtOut.sampleTimes[fIdx]}s:` });
         parts.push({ inline_data: { mime_type: 'image/jpeg', data: b64 } });
       }
     }
@@ -958,7 +958,7 @@ Trả về JSON thuần (không markdown):
 
       let nearestFrameIdx = 0;
       let bestDiff = Infinity;
-      poseOut.sampleTimes.forEach((st, fIdx) => {
+      courtOut.sampleTimes.forEach((st, fIdx) => {
         const d = Math.abs(st - ts);
         if (d < bestDiff) {
           bestDiff = d;
@@ -982,7 +982,7 @@ Trả về JSON thuần (không markdown):
         hitX: Number(headPt.x.toFixed(3)),
         hitY: Number(headPt.y.toFixed(3)),
         thumbnailDataUrl: getThumbnailNearFrame(
-          poseOut.thumbnailsByFrame,
+          courtOut.thumbnailsByFrame,
           nearestFrameIdx
         )
       };
@@ -1008,7 +1008,7 @@ Trả về JSON thuần (không markdown):
     title: options.title,
     matchType: options.matchType,
     isPublic: true,
-    durationSec: poseOut.durationSec,
+    durationSec: courtOut.durationSec,
     analysisMode: 'gemini-vision',
     players: playerIds,
     overallScore: Math.min(99, Math.max(40, Number(parsed.overallScore) || 80)),
@@ -1025,16 +1025,16 @@ export async function analyzePickleballVideo(
   file: File,
   options: AnalyzeOptions
 ): Promise<Omit<MatchAnalysis, 'ownerId' | 'ownerName' | 'createdAt'>> {
-  options.onProgress?.(4, 'Đang tách âm thanh va chạm vợt & khởi tạo Pose AI...');
+  options.onProgress?.(4, 'Đang tách âm thanh & nhận diện mặt sân chính giữa...');
 
-  const [audioRes, poseOut] = await Promise.all([
+  const [audioRes, courtOut] = await Promise.all([
     extractAudioImpacts(file),
-    trackPlayersAndExtractKinematics(file, options.matchType, options.onProgress)
+    trackCourtPlayersAndBall(file, options.matchType, options.onProgress)
   ]);
 
-  const profiles: PlayerProfile[] = poseOut.players.map((p) => p.profile);
+  const profiles: PlayerProfile[] = courtOut.players.map((p) => p.profile);
   const trackKeyframes: Record<string, PlayerTrackPoint[]> = {};
-  for (const p of poseOut.players) {
+  for (const p of courtOut.players) {
     trackKeyframes[p.profile.id] = p.frames.map((f) => ({
       t: Number(f.time.toFixed(2)),
       x: Number(f.headX.toFixed(3)),
@@ -1043,11 +1043,11 @@ export async function analyzePickleballVideo(
   }
 
   if (options.geminiApiKey && options.geminiApiKey.trim().length > 10) {
-    options.onProgress?.(85, 'Đang phân tích video đa phương thức bằng Gemini 2.5 Flash...');
+    options.onProgress?.(86, 'Đang phân tích sâu video bằng Gemini 2.5 Flash...');
     try {
       const result = await analyzeWithGeminiVision(
         file,
-        poseOut,
+        courtOut,
         profiles,
         trackKeyframes,
         options
@@ -1055,12 +1055,12 @@ export async function analyzePickleballVideo(
       options.onProgress?.(100, 'Hoàn tất phân tích!');
       return result;
     } catch (err) {
-      console.warn('Gemini Vision fallback to Pose + Audio CV:', err);
+      console.warn('Gemini Vision fallback to Court + Ball CV:', err);
     }
   }
 
-  options.onProgress?.(88, 'Đang giải bài toán chuỗi cú đánh & gán đúng người chạm bóng...');
-  const shots = solveShotsFromPoseAndAudio(poseOut, audioRes, options.matchType);
+  options.onProgress?.(90, 'Đang khớp quỹ đạo bóng & chuỗi cú đánh từng người...');
+  const shots = solveShotsFromCourtAndAudio(courtOut, audioRes, options.matchType);
 
   let rallyCount = shots.length > 0 ? 1 : 0;
   for (let i = 1; i < shots.length; i++) {
@@ -1071,13 +1071,13 @@ export async function analyzePickleballVideo(
   const overallScore = Math.min(
     96,
     Math.max(
-      54,
+      56,
       Math.round(metrics.consistencyPct * 0.55 + metrics.kitchenControlPct * 0.45 + 10)
     )
   );
 
   const playerIds = profiles.map((p) => p.id);
-  const summary = `Phân tích ${rallyCount} tình huống (${shots.length} cú đánh) trong ${poseOut.durationSec} giây trên sân chính giữa: độ ổn định đạt ${metrics.consistencyPct}% (${metrics.winnerCount} Winner, ${metrics.unforcedErrors} lỗi kỹ thuật). Tỷ lệ kiểm soát khu vực Kitchen (NVZ) đạt ${metrics.kitchenControlPct}%, tốc độ bóng trung bình ${metrics.avgPaceKmh} km/h.`;
+  const summary = `Phân tích ${rallyCount} tình huống (${shots.length} cú đánh) trong ${courtOut.durationSec} giây trên sân chính giữa: độ ổn định đạt ${metrics.consistencyPct}% (${metrics.winnerCount} Winner, ${metrics.unforcedErrors} lỗi kỹ thuật). Tỷ lệ kiểm soát khu vực Kitchen (NVZ) đạt ${metrics.kitchenControlPct}%, tốc độ bóng trung bình ${metrics.avgPaceKmh} km/h.`;
 
   options.onProgress?.(100, 'Hoàn tất phân tích!');
 
@@ -1085,7 +1085,7 @@ export async function analyzePickleballVideo(
     title: options.title,
     matchType: options.matchType,
     isPublic: true,
-    durationSec: poseOut.durationSec,
+    durationSec: courtOut.durationSec,
     analysisMode: 'motion-cv',
     players: playerIds,
     overallScore,
@@ -1101,32 +1101,32 @@ export function createDemoMatchAnalysis(): Omit<
   'ownerId' | 'ownerName' | 'createdAt'
 > {
   const profiles: PlayerProfile[] = [
-    { id: 'P1', color: PLAYER_COLORS[0], team: 'near', anchorX: 0.34, anchorY: 0.56 },
-    { id: 'P2', color: PLAYER_COLORS[1], team: 'near', anchorX: 0.68, anchorY: 0.56 },
-    { id: 'P3', color: PLAYER_COLORS[2], team: 'far', anchorX: 0.37, anchorY: 0.24 },
-    { id: 'P4', color: PLAYER_COLORS[3], team: 'far', anchorX: 0.63, anchorY: 0.24 }
+    { id: 'P1', color: PLAYER_COLORS[0], team: 'near', anchorX: 0.32, anchorY: 0.5 },
+    { id: 'P2', color: PLAYER_COLORS[1], team: 'near', anchorX: 0.52, anchorY: 0.41 },
+    { id: 'P3', color: PLAYER_COLORS[2], team: 'far', anchorX: 0.45, anchorY: 0.22 },
+    { id: 'P4', color: PLAYER_COLORS[3], team: 'far', anchorX: 0.53, anchorY: 0.22 }
   ];
 
   const trackKeyframes: Record<string, PlayerTrackPoint[]> = {
     P1: [
-      { t: 0, x: 0.32, y: 0.62 },
-      { t: 5, x: 0.35, y: 0.54 },
-      { t: 11, x: 0.42, y: 0.5 },
-      { t: 13.4, x: 0.57, y: 0.48 }, // P1 poaches into P2's right side!
-      { t: 16, x: 0.36, y: 0.54 }
+      { t: 0, x: 0.31, y: 0.54 },
+      { t: 5, x: 0.34, y: 0.46 },
+      { t: 11, x: 0.4, y: 0.43 },
+      { t: 13.4, x: 0.5, y: 0.41 },
+      { t: 15.5, x: 0.35, y: 0.46 }
     ],
     P2: [
-      { t: 0, x: 0.68, y: 0.56 },
-      { t: 8.2, x: 0.66, y: 0.5 },
-      { t: 13.4, x: 0.74, y: 0.52 }
+      { t: 0, x: 0.53, y: 0.44 },
+      { t: 8.2, x: 0.54, y: 0.41 },
+      { t: 13.4, x: 0.61, y: 0.43 }
     ],
     P3: [
-      { t: 0, x: 0.36, y: 0.24 },
-      { t: 9.6, x: 0.4, y: 0.28 }
+      { t: 0, x: 0.44, y: 0.22 },
+      { t: 9.6, x: 0.45, y: 0.25 }
     ],
     P4: [
-      { t: 0, x: 0.63, y: 0.24 },
-      { t: 6.4, x: 0.61, y: 0.28 }
+      { t: 0, x: 0.53, y: 0.22 },
+      { t: 6.4, x: 0.52, y: 0.25 }
     ]
   };
 
@@ -1141,8 +1141,8 @@ export function createDemoMatchAnalysis(): Omit<
       outcome: 'In Play',
       zone: 'Baseline',
       paceKmh: 68,
-      hitX: 0.33,
-      hitY: 0.6,
+      hitX: 0.31,
+      hitY: 0.53,
       note: 'Giao bóng thuận tay sâu về góc cuối sân, ép đối thủ trả bóng ngắn.'
     },
     {
@@ -1155,8 +1155,8 @@ export function createDemoMatchAnalysis(): Omit<
       outcome: 'In Play',
       zone: 'Baseline',
       paceKmh: 56,
-      hitX: 0.37,
-      hitY: 0.25,
+      hitX: 0.44,
+      hitY: 0.23,
       note: 'Trả giao bóng trái tay sâu, đủ thời gian dâng lên lưới.'
     },
     {
@@ -1169,8 +1169,8 @@ export function createDemoMatchAnalysis(): Omit<
       outcome: 'In Play',
       zone: 'Transition',
       paceKmh: 36,
-      hitX: 0.35,
-      hitY: 0.54,
+      hitX: 0.34,
+      hitY: 0.46,
       note: 'Cú Drop vòng cung mềm qua mép lưới vào ô Kitchen.'
     },
     {
@@ -1183,8 +1183,8 @@ export function createDemoMatchAnalysis(): Omit<
       outcome: 'In Play',
       zone: 'Kitchen (NVZ)',
       paceKmh: 28,
-      hitX: 0.61,
-      hitY: 0.28,
+      hitX: 0.52,
+      hitY: 0.25,
       note: 'Dink trái tay chéo sân giữ bóng thấp.'
     },
     {
@@ -1197,8 +1197,8 @@ export function createDemoMatchAnalysis(): Omit<
       outcome: 'In Play',
       zone: 'Kitchen (NVZ)',
       paceKmh: 32,
-      hitX: 0.66,
-      hitY: 0.5,
+      hitX: 0.54,
+      hitY: 0.41,
       note: 'Dink hơi cao hơn mép lưới ~15cm, tạo cơ hội cho đối thủ tấn công.'
     },
     {
@@ -1211,8 +1211,8 @@ export function createDemoMatchAnalysis(): Omit<
       outcome: 'In Play',
       zone: 'Kitchen (NVZ)',
       paceKmh: 81,
-      hitX: 0.4,
-      hitY: 0.28,
+      hitX: 0.45,
+      hitY: 0.25,
       note: 'Drive thuận tay tốc độ cao nhắm vào khoảng giữa sân.'
     },
     {
@@ -1225,8 +1225,8 @@ export function createDemoMatchAnalysis(): Omit<
       outcome: 'In Play',
       zone: 'Transition',
       paceKmh: 34,
-      hitX: 0.42,
-      hitY: 0.5,
+      hitX: 0.4,
+      hitY: 0.43,
       note: 'Chặn trái tay mềm hóa giải cú Drive mạnh thành bóng rơi sát lưới.'
     },
     {
@@ -1239,8 +1239,8 @@ export function createDemoMatchAnalysis(): Omit<
       outcome: 'In Play',
       zone: 'Kitchen (NVZ)',
       paceKmh: 30,
-      hitX: 0.6,
-      hitY: 0.28,
+      hitX: 0.52,
+      hitY: 0.25,
       note: 'Trả Dink hơi bổng sang phần sân phải.'
     },
     {
@@ -1253,8 +1253,8 @@ export function createDemoMatchAnalysis(): Omit<
       outcome: 'Winner',
       zone: 'Kitchen (NVZ)',
       paceKmh: 76,
-      hitX: 0.57,
-      hitY: 0.48,
+      hitX: 0.5,
+      hitY: 0.41,
       note: 'P1 chủ động nhoài sang ô bên phải của P2 (poach) dứt điểm Drive Winner!'
     }
   ];
